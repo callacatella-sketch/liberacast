@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiberaCast · Chat</title>
+<style>
+  /* Two modes:
+     - default: transparent overlay for an OBS "Browser" source (on top of the video)
+     - ?dock=1: panel for OBS "Docks → Custom Browser Docks" (dark background, history, scrolling) */
+  html, body { margin: 0; background: transparent; font: 600 17px/1.35 system-ui, "Segoe UI", sans-serif; color: #fff; overflow: hidden; }
+  #feed { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; padding: 10px; }
+  .m { display: flex; gap: 8px; align-items: flex-start; background: rgba(12, 14, 20, .72); border-radius: 12px; padding: 8px 12px; animation: in .25s ease-out; text-shadow: 0 1px 2px rgba(0,0,0,.5); }
+  .p { flex: none; width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font-size: 10px; font-weight: 800; color: #fff; }
+  .a { font-weight: 800; margin-right: 6px; }
+  .t { font-weight: 500; word-break: break-word; }
+  .time { display: none; }
+  @keyframes in { from { transform: translateX(-12px); opacity: 0; } }
+
+  body.dock { background: #1d1f26; font: 500 13.5px/1.4 system-ui, "Segoe UI", sans-serif; color: #e7e9ef; overflow: auto; }
+  body.dock #feed { position: static; justify-content: flex-start; gap: 0; padding: 4px 0 8px; min-height: 100vh; box-sizing: border-box; }
+  body.dock .m { background: none; border-radius: 0; padding: 5px 10px; text-shadow: none; animation: none; }
+  body.dock .m:hover { background: rgba(255,255,255,.04); }
+  body.dock .p { width: 18px; height: 18px; font-size: 8.5px; border-radius: 5px; margin-top: 1px; }
+  body.dock .time { display: inline; color: #6b7284; font-size: 11px; margin-right: 6px; font-variant-numeric: tabular-nums; }
+  body.dock #empty { padding: 18px 12px; color: #8d95a8; text-align: center; font-size: 12.5px; }
+  #empty { display: none; }
+  body.dock #empty { display: block; }
+</style>
+</head>
+<body>
+<div id="feed"><div id="empty">LiberaCast · in attesa di messaggi dalla chat…</div></div>
+<script>
+  const P = { twitch: ['TW', '#9146ff'], youtube: ['YT', '#ff0033'] };
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const params = new URLSearchParams(location.search);
+  const dock = params.has('dock');
+  if (dock) document.body.classList.add('dock');
+  const feed = document.getElementById('feed');
+  const seen = new Set();
+  const es = new EventSource('/api/overlay/chat?token=' + encodeURIComponent(params.get('token') || '') + (dock ? '&history=1' : ''));
+  es.addEventListener('chat', (e) => {
+    const m = JSON.parse(e.data);
+    if (seen.has(m.id)) return; // history replay after a reconnect
+    seen.add(m.id);
+    document.getElementById('empty')?.remove();
+    const [t, c] = P[m.platform] || ['?', '#555'];
+    const atBottom = document.scrollingElement.scrollHeight - document.scrollingElement.scrollTop - innerHeight < 60;
+    const div = document.createElement('div');
+    div.className = 'm';
+    const time = m.at ? new Date(m.at).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) : '';
+    div.innerHTML = `<span class="p" style="background:${c}">${t}</span><div><span class="time">${time}</span><span class="a" style="color:${esc(m.color || '#c9b8ff')}">${esc(m.author)}</span><span class="t">${esc(m.text)}</span></div>`;
+    feed.append(div);
+    if (dock) {
+      while (feed.children.length > 300) feed.firstElementChild.remove();
+      if (atBottom) window.scrollTo(0, document.scrollingElement.scrollHeight);
+    } else {
+      while (feed.children.length > 14) feed.firstElementChild.remove();
+      setTimeout(() => div.remove(), 120000);
+    }
+  });
+</script>
+</body>
+</html>

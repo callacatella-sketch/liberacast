@@ -1,0 +1,31 @@
+{
+  "name": "liberacast",
+  "version": "0.1.0",
+  "description": "Multistreaming e pubblicazione multi-piattaforma gratuita e open source: alternativa self-hosted a Restream + Upload-Post",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "check": "node --check src/server.js",
+    "selftest": "node scripts/selftest.mjs"
+  },
+  "keywords": [
+    "multistream",
+    "restream",
+    "rtmp",
+    "obs",
+    "social-media",
+    "scheduler",
+    "open-source"
+  ],
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "node-media-server": "^2.7.4",
+    "ws": "^8.23.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

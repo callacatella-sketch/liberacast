@@ -1,0 +1,76 @@
+// LiberaCast — free & open-source multistreaming + multi-platform publishing.
+import http from 'node:http';
+import path from 'node:path';
+import { config } from './config.js';
+import { db } from './db.js';
+import { log } from './events.js';
+import { HttpError, parseCookies, sendFile, sendJson, serveStatic } from './http.js';
+import { randomToken, sha256, verifySession } from './security.js';
+import { router } from './routes.js';
+import { createStream, startIngest } from './media/live.js';
+import { studioWss } from './media/studio.js';
+import { vodTick } from './media/vod.js';
+import { postsTick, recoverPosts } from './social/index.js';
+import './chat.js';
+
+function authenticate(req) {
+  if (verifySession(parseCookies(req).lc_session)) return { type: 'session' };
+  const m = (req.headers.authorization || '').match(/^(?:Bearer|Apikey)\s+(\S+)/i);
+  if (m) {
+    const key = db.find('apiKeys', (k) => k.hash === sha256(m[1]));
+    if (key) {
+      key.lastUsedAt = new Date().toISOString();
+      db.save();
+      return { type: 'apikey', keyId: key.id };
+    }
+  }
+  return null;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  req.user = authenticate(req);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  try {
+    const route = router.match(req.method === 'HEAD' ? 'GET' : req.method, url.pathname);
+    if (route) {
+      if (!route.opts.public && !req.user) {
+        if (url.pathname.startsWith('/api/')) return sendJson(res, 401, { error: 'Non autenticato' });
+        res.writeHead(302, { Location: '/#/login' });
+        return res.end();
+      }
+      req.params = route.params;
+      return await route.handler(req, res);
+    }
+    if (url.pathname.startsWith('/api/')) return sendJson(res, 404, { error: 'Endpoint non trovato' });
+    if (url.pathname === '/') return sendFile(req, res, path.join(config.publicDir, 'index.html'));
+    if (url.pathname === '/overlay/chat') return sendFile(req, res, path.join(config.publicDir, 'overlay-chat.html'));
+    return serveStatic(req, res, config.publicDir, url.pathname);
+  } catch (e) {
+    if (res.headersSent) return res.end();
+    if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message });
+    log('error', 'http', `${req.method} ${url.pathname}: ${e.stack || e.message}`);
+    sendJson(res, 500, { error: e.message });
+  }
+});
+
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname !== '/ws/studio' || !authenticate(req)) return socket.destroy();
+  studioWss.handleUpgrade(req, socket, head, (ws) => studioWss.emit('connection', ws, req));
+});
+
+// ---------------------------------------------------------------- boot
+if (!db.list('streams').length) createStream();
+if (!db.settings.overlayToken) db.settings.overlayToken = randomToken(18);
+for (const v of db.list('vod', (x) => x.status === 'running')) Object.assign(v, { status: 'error', error: 'Interrotto da un riavvio del server' });
+recoverPosts();
+db.save();
+
+startIngest();
+setInterval(() => { postsTick(); vodTick(); }, 10000);
+
+server.listen(config.port, config.host, () => {
+  log('info', 'server', `LiberaCast ${config.version} → dashboard http://localhost:${config.port}  ·  RTMP rtmp://localhost:${config.rtmpPort}/live`);
+});

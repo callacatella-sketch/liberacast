@@ -1,0 +1,30 @@
+# LiberaCast con Docker Compose (richiede Docker Compose v2.24 o superiore).
+#
+#   mkdir -p data          # su Linux: sudo chown 1000:1000 data  (il container gira come uid 1000)
+#   docker compose up -d
+#   apri http://localhost:8080
+services:
+  liberacast:
+    build: .
+    image: liberacast:local
+    container_name: liberacast
+    restart: unless-stopped
+    # Processo init leggero (tini): inoltra i segnali e raccoglie i processi FFmpeg terminati.
+    init: true
+    ports:
+      - "8080:8080"   # dashboard, API REST, overlay chat, link pubblici ai media
+      - "1935:1935"   # ingest RTMP: OBS -> rtmp://<host>:1935/live
+    volumes:
+      - ./data:/app/data
+    # Opzionale: PUBLIC_URL, APP_SECRET, SECURE_COOKIES... (vedi .env.example)
+    env_file:
+      - path: .env
+        required: false
+    # Valori interni al container: hanno la precedenza sul file .env.
+    # Per cambiare le porte esposte modifica la parte sinistra di "ports", non queste.
+    environment:
+      PORT: "8080"
+      RTMP_PORT: "1935"
+      HOST: "0.0.0.0"
+      DATA_DIR: /app/data
+      FFMPEG_PATH: /usr/bin/ffmpeg
