@@ -15,6 +15,8 @@ import { ffmpegVersion } from './media/ffmpeg.js';
 import { cancelVod, startVod } from './media/vod.js';
 import { chatStatus, getMessages, restartSource, sendYoutubeMessage, startChat, stopChat } from './chat.js';
 import { buildAuthorizeUrl, getAccessToken, takePending } from './social/oauth.js';
+import { camSettings, camStatus, regenerate, restartCam } from './cam/index.js';
+import { openOnPhone } from './cam/adb.js';
 import {
   completeOAuth, connectManual, defaultProfileId, nextQueueSlot, oauthAppsMeta, providerById, providersMeta,
   publishPost, sanitizeAccount, verifyAccount,
@@ -530,6 +532,32 @@ router.get('/api/overlay/chat', (req, res) => {
   // OBS dock mode: replay recent messages so the panel is not empty after a reload.
   if (q.get('history')) for (const m of getMessages().slice(-50)) res.write(`event: chat\ndata: ${JSON.stringify(m)}\n\n`);
 }, pub);
+
+// ------------------------------------------------------------------ LiberaCast Cam (phone as webcam, Wi-Fi or USB)
+router.get('/api/cam', (req, res) => sendJson(res, 200, camStatus()));
+router.patch('/api/cam', async (req, res) => {
+  const body = await readJson(req);
+  const s = camSettings();
+  if (body.port !== undefined) {
+    const p = Number(body.port);
+    if (!Number.isInteger(p) || p < 1024 || p > 65535 || p === config.port || p === config.rtmpPort) fail(400, 'Porta non valida (1024–65535, diversa da dashboard e RTMP)');
+    s.port = p;
+  }
+  if (typeof body.enabled === 'boolean') s.enabled = body.enabled;
+  db.save();
+  await restartCam();
+  sendJson(res, 200, camStatus());
+});
+router.post('/api/cam/regenerate', async (req, res) => {
+  const { what } = await readJson(req);
+  regenerate(what === 'token' ? 'token' : 'code');
+  sendJson(res, 200, camStatus());
+});
+router.post('/api/cam/open-on-phone', async (req, res) => {
+  const { serial } = await readJson(req);
+  try { await openOnPhone(String(serial || ''), camStatus().usbUrl); } catch (e) { fail(400, e.message); }
+  sendJson(res, 200, { ok: true });
+});
 
 // ------------------------------------------------------------------ settings & API keys
 const SECRET_PATHS = ['clientSecret'];

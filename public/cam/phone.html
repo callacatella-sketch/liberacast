@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>LiberaCast Cam</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/cam/phone.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="mark">📱</span><div>LiberaCast Cam<small>Il telefono come webcam, gratis</small></div></div>
+  <span class="pill" id="pill">Avvio…</span>
+</header>
+
+<section id="insecure" hidden class="card">
+  <h1>Apri il link sicuro</h1>
+  <p>Il browser permette di usare la fotocamera solo da una pagina sicura. Inquadra il codice QR nella pagina <b>Fotocamera telefono</b> di LiberaCast (indirizzo che inizia con <b>https://</b>) oppure collega il telefono con il cavo USB.</p>
+</section>
+
+<section id="pair" hidden class="card">
+  <h1>Collega il telefono</h1>
+  <p>Scrivi il codice mostrato nella pagina <b>Fotocamera telefono</b> di LiberaCast sul PC.</p>
+  <form id="pair-form"><input id="pair-code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Codice" required minlength="4"><button class="btn primary">Collega</button></form>
+  <p class="muted small" id="pair-error"></p>
+</section>
+
+<main id="main" hidden>
+  <div class="stage">
+    <video id="pv" autoplay playsinline muted></video>
+    <div class="badge" id="info"></div>
+    <button class="start" id="start">▶ Avvia fotocamera</button>
+  </div>
+
+  <div class="controls">
+    <button class="ctl" id="flip"><span>🔄</span>Cambia</button>
+    <button class="ctl" id="mic"><span>🎙️</span>Microfono</button>
+    <button class="ctl" id="torch" disabled><span>🔦</span>Torcia</button>
+    <button class="ctl" id="dim-btn"><span>🌙</span>Schermo scuro</button>
+  </div>
+
+  <div class="card stack">
+    <div class="grid2">
+      <label>Qualità<select id="res"><option value="720">HD 720p</option><option value="1080">Full HD 1080p</option><option value="2160">4K (se supportato)</option></select></label>
+      <label>Fluidità<select id="fps"><option value="30">30 fps</option><option value="60">60 fps</option></select></label>
+    </div>
+    <label id="zoom-row" hidden>Zoom <span id="zoom-val"></span><input type="range" id="zoom"></label>
+    <label>Nome di questo telefono<input id="name" maxlength="40"></label>
+    <p class="muted small" id="link-info"></p>
+  </div>
+
+  <div class="card tips">
+    <b>Consigli</b>
+    <ul>
+      <li>Tieni questa pagina aperta e lo schermo acceso: usa <b>Schermo scuro</b> per risparmiare batteria.</li>
+      <li>Collega il caricabatterie durante le dirette lunghe e lascia il telefono all'aria.</li>
+      <li>Attiva <b>Non disturbare</b>: una chiamata può fermare la fotocamera.</li>
+      <li>La fotocamera posteriore è quella con la qualità migliore.</li>
+    </ul>
+  </div>
+</main>
+
+<div id="dim" hidden><p>LiberaCast Cam è attiva<br><small>Tocca per riaccendere lo schermo</small></p></div>
+<div id="toast" hidden></div>
+<script type="module" src="/cam/phone.js"></script>
+</body>
+</html>

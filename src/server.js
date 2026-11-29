@@ -12,6 +12,7 @@ import { studioWss } from './media/studio.js';
 import { vodTick } from './media/vod.js';
 import { postsTick, recoverPosts } from './social/index.js';
 import './chat.js';
+import { phonePage, startCam, upgradePhone, upgradeViewer } from './cam/index.js';
 
 function authenticate(req) {
   if (verifySession(parseCookies(req).lc_session)) return { type: 'session' };
@@ -46,6 +47,12 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) return sendJson(res, 404, { error: 'Endpoint non trovato' });
     if (url.pathname === '/') return sendFile(req, res, path.join(config.publicDir, 'index.html'));
     if (url.pathname === '/overlay/chat') return sendFile(req, res, path.join(config.publicDir, 'overlay-chat.html'));
+    // LiberaCast Cam: the phone page, reached through the USB tunnel (http://localhost:<port>/c/<code>).
+    if (/^\/c\/[\w-]{4,40}\/?$/.test(url.pathname)) {
+      res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self)');
+      res.setHeader('Cache-Control', 'no-store');
+      return sendFile(req, res, phonePage);
+    }
     return serveStatic(req, res, config.publicDir, url.pathname);
   } catch (e) {
     if (res.headersSent) return res.end();
@@ -57,6 +64,11 @@ const server = http.createServer(async (req, res) => {
 
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
+  if (url.pathname === '/ws/cam') {
+    // Phones through the USB tunnel send media over this socket; viewers are the dashboard (session) or OBS (token).
+    if (url.searchParams.get('role') === 'phone') return upgradePhone(req, socket, head, 'ws');
+    return upgradeViewer(req, socket, head, !!authenticate(req));
+  }
   if (url.pathname !== '/ws/studio' || !authenticate(req)) return socket.destroy();
   studioWss.handleUpgrade(req, socket, head, (ws) => studioWss.emit('connection', ws, req));
 });
@@ -69,6 +81,7 @@ recoverPosts();
 db.save();
 
 startIngest();
+startCam().catch((e) => log('error', 'cam', e.message));
 setInterval(() => { postsTick(); vodTick(); }, 10000);
 
 server.listen(config.port, config.host, () => {

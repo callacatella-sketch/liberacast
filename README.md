@@ -53,6 +53,7 @@ Le scelte di progetto sono spiegate in [docs/DESIGN.md](docs/DESIGN.md).
 - **Più ingest in contemporanea**, ognuno con chiave, destinazioni e impostazioni proprie (per esempio un canale gaming e uno per un cliente).
 - **Registrazione automatica** di ogni diretta nella libreria (`.mkv` durante la diretta, poi `.mp4`).
 - **Anteprima live** nella dashboard (HLS), con bitrate, codec e risoluzione dell'ingest e stato/bitrate di ogni destinazione.
+- **Fotocamera del telefono come webcam (LiberaCast Cam)**: il telefono diventa una webcam per OBS e per lo Studio, via **Wi-Fi** (WebRTC, bassa latenza) o con il **cavo USB** (Android, tramite `adb`). Niente app da installare, fino a 4K, fotocamera frontale/posteriore, microfono, torcia e zoom comandabili dal PC, nessuna filigrana. Vedi [la guida](#fotocamera-del-telefono-come-webcam).
 - **Studio nel browser**: camera, condivisione schermo, microfono, quattro layout (camera, schermo, schermo + camera, affiancati), titolo e banner in sovrimpressione; uscita a 720p o 1080p. Nessun programma da installare.
 - **Chat unificata**: Twitch (lettura anonima, senza chiavi) e YouTube (tramite l'account Google collegato, con risposta dalla dashboard). Si avvia da sola quando vai in diretta. **Overlay per OBS** su `/overlay/chat`.
 - **Video programmati** (Upload & Stream): un video della libreria va in diretta da solo all'orario scelto su tutte le destinazioni dell'ingest, anche in loop e con **replica giornaliera o settimanale** (comodo per i `[REPLAY]` fissi).
@@ -245,6 +246,18 @@ Altri suggerimenti:
 - **Studio nel browser** al posto di OBS: funziona su **Chrome, Edge o Firefox**, da `http://localhost` o da un indirizzo **HTTPS** (i browser bloccano camera e schermo sulle pagine `http://` remote). Alcuni browser integrati in altre applicazioni bloccano l'accesso alla camera: in quel caso apri la dashboard in un browser normale. Per giochi o scene complesse OBS resta la scelta migliore.
 
 ---
+
+## Fotocamera del telefono come webcam
+
+LiberaCast Cam trasforma il telefono in una webcam, gratis, come fanno app a pagamento tipo DroidCam o Camo. Si attiva dalla pagina **Fotocamera telefono** della dashboard.
+
+**Via Wi-Fi** (Android e iPhone): telefono e PC sulla stessa rete; inquadri il codice QR e il telefono apre la pagina della fotocamera nel browser. Il video arriva al PC con WebRTC, direttamente e con poca latenza. LiberaCast apre sulla rete locale una porta HTTPS (predefinita **8443**, `CAM_PORT`) che serve **solo** la pagina della fotocamera, protetta da un codice; la dashboard resta privata. Il certificato HTTPS è generato dal tuo LiberaCast: la prima volta il telefono avvisa che non è verificato, tocca **Avanzate → Procedi**.
+
+**Via cavo USB** (Android, consigliato con un Wi-Fi lento): serve `adb`, lo strumento gratuito di Google (`winget install Google.PlatformTools` su Windows, `brew install android-platform-tools` su macOS, `sudo apt install adb` su Linux). Sul telefono attiva **Opzioni sviluppatore → Debug USB** e collega il cavo: LiberaCast apre da solo il tunnel (`adb reverse`) e con **Apri sul telefono** avvia la pagina della fotocamera. Il video viaggia nel cavo, senza Wi-Fi e senza avvisi di certificato.
+
+**In OBS**: aggiungi una sorgente **Browser** con il link mostrato nella pagina (larghezza 1920, altezza 1080; spunta «Controlla l'audio tramite OBS» se usi il microfono del telefono). **Nello Studio**: scegli «📱 Telefono (LiberaCast Cam)» come camera.
+
+Dal PC puoi cambiare fotocamera, qualità (720p, 1080p, 4K) e fluidità (30/60 fps), accendere torcia e microfono, regolare lo zoom e oscurare lo schermo del telefono per risparmiare batteria. Tieni la pagina aperta sul telefono, collega il caricabatterie nelle dirette lunghe e attiva «Non disturbare».
 
 ## Collegare i social
 
@@ -500,9 +513,11 @@ liberacast/
 │       ├── oauth.js       OAuth2 + PKCE con le tue app sviluppatore
 │       ├── util.js        helper condivisi dai connettori
 │       └── providers/     un file per piattaforma (12)
+│   └── cam/               LiberaCast Cam: hub WebRTC/USB, porta HTTPS locale, certificato, adb
 ├── public/                dashboard in JavaScript vanilla, nessuna build
 │   ├── index.html · css/app.css · js/app.js · js/core.js · js/pages/*.js
-│   └── overlay-chat.html  overlay della chat per OBS
+│   ├── overlay-chat.html  overlay della chat per OBS
+│   └── cam/               pagina del telefono, sorgente per OBS (view.html), client condiviso
 ├── scripts/selftest.mjs   test end-to-end del motore live
 ├── docs/DESIGN.md         scelte di progetto
 ├── avvia-windows.cmd      avvio con doppio clic su Windows
@@ -569,7 +584,7 @@ Segnalazioni, test su account reali, traduzioni e pull request sono benvenuti. L
 
 **What it does**
 
-- **Live**: RTMP ingest on port 1935 (OBS → `rtmp://host:1935/live` + stream key); unlimited destinations (YouTube, Twitch, Kick, Facebook, Instagram, TikTok LIVE, X, LinkedIn, Steam, Rumble, Trovo, DLive, Owncast, PeerTube, any RTMP/RTMPS/SRT); one FFmpeg process per destination, either stream copy (near-zero CPU) or per-destination transcode, including vertical 9:16; toggle destinations while live; auto-reconnect with backoff; a disconnect grace period; multiple simultaneous ingests; automatic recording to the library; HLS live preview; a browser Studio (camera, screen, mic, banners); unified Twitch + YouTube chat with an OBS overlay; scheduled VOD-to-live with loop and daily/weekly repeat.
+- **Live**: RTMP ingest on port 1935 (OBS → `rtmp://host:1935/live` + stream key); unlimited destinations (YouTube, Twitch, Kick, Facebook, Instagram, TikTok LIVE, X, LinkedIn, Steam, Rumble, Trovo, DLive, Owncast, PeerTube, any RTMP/RTMPS/SRT); one FFmpeg process per destination, either stream copy (near-zero CPU) or per-destination transcode, including vertical 9:16; toggle destinations while live; auto-reconnect with backoff; a disconnect grace period; multiple simultaneous ingests; automatic recording to the library; HLS live preview; a browser Studio (camera, screen, mic, banners); LiberaCast Cam to use a phone as a webcam over Wi-Fi (WebRTC) or USB (adb), up to 4K, no app and no watermark; unified Twitch + YouTube chat with an OBS overlay; scheduled VOD-to-live with loop and daily/weekly repeat.
 - **Publishing**: one composer for 12 connectors using official APIs (YouTube, TikTok, Instagram, Facebook Pages, Threads, X, LinkedIn, Bluesky, Mastodon, Telegram, Discord, generic Webhook); per-account caption/title overrides and options; first comment; scheduling, timezone-aware queue slots, calendar; history with per-platform results and retry; profiles for brands or clients.
 - **Content**: media library with recordings and a clip editor (cut, 9:16 crop or blurred-background vertical).
 - **Automation**: REST API with API keys, an Upload-Post-style `POST /api/v1/upload` endpoint (multipart, `platforms[]`), Server-Sent Events, and HMAC-signed webhooks for n8n/Make/Zapier.

@@ -6,6 +6,7 @@ const NAV = [
     ['', 'home', 'Panoramica'],
     ['live', 'radio', 'Diretta e destinazioni'],
     ['studio', 'video', 'Studio nel browser'],
+    ['phonecam', 'phone', 'Fotocamera telefono'],
     ['chat', 'chat', 'Chat unificata'],
     ['vod', 'clock', 'Video programmati'],
   ]],

@@ -1,0 +1,337 @@
+// LiberaCast Cam — phone side. Captures the camera (and optionally the microphone) and sends it to LiberaCast:
+//  - over Wi-Fi with WebRTC, one peer connection per viewer (OBS, dashboard, Studio), straight to the PC;
+//  - over USB (page opened at http://localhost through the adb tunnel) as MediaRecorder WebM chunks on the WebSocket.
+// The PC can also control the phone remotely (camera, quality, torch, zoom, microphone).
+const $ = (s) => document.querySelector(s);
+// Wi-Fi pages are always https (LAN listener); the USB tunnel serves plain http on localhost. The server confirms the
+// transport in its 'welcome' message, which is what counts.
+let usb = location.protocol === 'http:';
+let transport = usb ? 'ws' : 'webrtc';
+const RES = { 720: [1280, 720, 4_000_000], 1080: [1920, 1080, 8_000_000], 2160: [3840, 2160, 20_000_000] };
+
+const mem = {
+  get(k, d) { try { const v = localStorage.getItem(`lccam.${k}`); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(`lccam.${k}`, JSON.stringify(v)); } catch { /* private mode */ } },
+};
+const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
+const phoneId = mem.get('id', null) || (() => { const v = randomId(); mem.set('id', v); return v; })();
+const defaultName = () => (/iPhone/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Telefono Android' : 'Fotocamera');
+
+const cfg = {
+  facing: mem.get('facing', 'environment'), res: Number(mem.get('res', 1080)), fps: Number(mem.get('fps', 30)),
+  mic: mem.get('mic', true), name: mem.get('name', defaultName()),
+};
+let code = (location.pathname.match(/^\/c\/([\w-]+)/) || [])[1] || mem.get('code', '');
+let stream = null;
+let ws = null;
+let opened = false;
+let failures = 0;
+const viewers = new Set();
+const peers = new Map(); // vid -> RTCPeerConnection (Wi-Fi)
+let recorder = null; // USB
+let backlog = false;
+let wakeLock = null;
+let torchOn = false;
+let battery = null;
+
+// ---------------------------------------------------------------- ui helpers
+function toast(text, ms = 3500) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => { t.hidden = true; }, ms);
+}
+function pill(text, kind = '') { const p = $('#pill'); p.textContent = text; p.className = `pill ${kind}`; }
+function updatePill() {
+  if (!ws || ws.readyState !== 1) return pill(opened ? 'Riconnessione…' : 'Collegamento…', 'warn');
+  if (!stream) return pill('Collegato · avvia la fotocamera', 'warn');
+  pill(viewers.size ? `In uso · ${viewers.size} ${viewers.size === 1 ? 'sorgente' : 'sorgenti'}` : 'Collegato · in attesa', viewers.size ? 'ok' : '');
+}
+function updateInfo() {
+  const v = stream?.getVideoTracks()[0];
+  const st = v?.getSettings() || {};
+  $('#info').textContent = v ? `${st.width}×${st.height} · ${Math.round(st.frameRate || cfg.fps)} fps · ${usb ? 'USB' : 'Wi-Fi'}` : '';
+  $('#flip').querySelector('span').textContent = cfg.facing === 'user' ? '🤳' : '📷';
+  $('#mic').classList.toggle('off', !cfg.mic);
+  $('#torch').classList.toggle('on', torchOn);
+  $('#res').value = String(cfg.res);
+  $('#fps').value = String(cfg.fps);
+}
+
+// ---------------------------------------------------------------- camera
+async function startCamera() {
+  const [w, h] = RES[cfg.res] || RES[1080];
+  const video = { facingMode: { ideal: cfg.facing }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: cfg.fps, max: cfg.fps } };
+  const audio = cfg.mic ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true } : false;
+  let next;
+  try {
+    next = await navigator.mediaDevices.getUserMedia({ video, audio });
+  } catch (e) {
+    if (!audio) throw e;
+    next = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    cfg.mic = false;
+    toast('Microfono non disponibile: solo video');
+  }
+  const old = stream;
+  stream = next;
+  const vt = stream.getVideoTracks()[0];
+  if (vt) vt.contentHint = 'motion';
+  $('#pv').srcObject = stream;
+  $('#pv').classList.toggle('mirror', cfg.facing === 'user');
+  $('#start').hidden = true;
+  torchOn = false;
+  setupCapabilities();
+  await streamChanged(old);
+  old?.getTracks().forEach((t) => t.stop());
+  keepAwake();
+  updateInfo();
+  updatePill();
+  sendStatus();
+}
+
+function setupCapabilities() {
+  const vt = stream?.getVideoTracks()[0];
+  const caps = vt?.getCapabilities?.() || {};
+  $('#torch').disabled = !caps.torch;
+  const z = caps.zoom;
+  $('#zoom-row').hidden = !z || z.max <= z.min;
+  if (z && z.max > z.min) {
+    const zr = $('#zoom');
+    Object.assign(zr, { min: z.min, max: z.max, step: z.step || 0.1 });
+    zr.value = vt.getSettings().zoom || z.min;
+    $('#zoom-val').textContent = `${Number(zr.value).toFixed(1)}×`;
+  }
+}
+
+async function setTorch(on) {
+  const vt = stream?.getVideoTracks()[0];
+  if (!vt) return;
+  try { await vt.applyConstraints({ advanced: [{ torch: !!on }] }); torchOn = !!on; } catch { toast('Torcia non disponibile'); }
+  updateInfo(); sendStatus();
+}
+async function setZoom(v) {
+  const vt = stream?.getVideoTracks()[0];
+  if (!vt) return;
+  try { await vt.applyConstraints({ advanced: [{ zoom: Number(v) }] }); } catch { /* unsupported */ }
+  $('#zoom').value = v;
+  $('#zoom-val').textContent = `${Number(v).toFixed(1)}×`;
+  sendStatus();
+}
+async function setMic(on) {
+  cfg.mic = !!on;
+  mem.set('mic', cfg.mic);
+  const at = stream?.getAudioTracks()[0];
+  if (at) at.enabled = cfg.mic; // keep the track: no renegotiation, just silence
+  else if (cfg.mic && stream) await startCamera(); // the stream has no microphone yet: ask for it
+  updateInfo(); sendStatus();
+}
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && document.visibilityState === 'visible' && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch { /* ignore */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') keepAwake();
+  sendStatus();
+});
+
+// ---------------------------------------------------------------- Wi-Fi: one WebRTC peer per viewer
+async function createPeer(vid) {
+  peers.get(vid)?.close();
+  if (!stream) return;
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  peers.set(vid, pc);
+  for (const t of stream.getTracks()) pc.addTrack(t, stream);
+  pc.onicecandidate = (e) => { if (e.candidate) send({ type: 'signal', to: vid, data: { candidate: e.candidate } }); };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') tuneBitrate(pc);
+    if (pc.connectionState === 'failed' && peers.get(vid) === pc) {
+      pc.close(); peers.delete(vid);
+      setTimeout(() => { if (viewers.has(vid) && !peers.has(vid)) createPeer(vid); }, 2000);
+    }
+  };
+  pc.pending = [];
+  await pc.setLocalDescription(await pc.createOffer());
+  send({ type: 'signal', to: vid, data: { sdp: pc.localDescription } });
+}
+async function tuneBitrate(pc) {
+  for (const s of pc.getSenders()) {
+    if (s.track?.kind !== 'video') continue;
+    const p = s.getParameters();
+    if (!p.encodings?.length) p.encodings = [{}];
+    p.encodings[0].maxBitrate = (RES[cfg.res] || RES[1080])[2];
+    p.encodings[0].maxFramerate = cfg.fps;
+    // A webcam should stay sharp: under congestion lower the frame rate, not the resolution.
+    p.degradationPreference = 'maintain-resolution';
+    await s.setParameters(p).catch(async () => { delete p.degradationPreference; await s.setParameters(p).catch(() => {}); });
+  }
+}
+async function onSignal(from, data) {
+  const pc = peers.get(from);
+  if (!pc) return;
+  if (data.sdp) {
+    await pc.setRemoteDescription(data.sdp);
+    for (const c of pc.pending.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+  } else if (data.candidate) {
+    if (pc.remoteDescription) await pc.addIceCandidate(data.candidate).catch(() => {});
+    else pc.pending.push(data.candidate);
+  }
+}
+
+// ---------------------------------------------------------------- USB: MediaRecorder over the WebSocket
+function pickMime(hasAudio) {
+  const list = hasAudio
+    ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=h264,opus', 'video/webm']
+    : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm;codecs=h264', 'video/webm'];
+  return list.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+}
+function stopRecorder() {
+  if (recorder) { recorder.ondataavailable = null; try { recorder.stop(); } catch { /* ignore */ } }
+  recorder = null;
+}
+// Every viewer must receive a fresh WebM header and start on a keyframe: the recorder restarts when a viewer joins.
+function restartRecorder() {
+  stopRecorder();
+  backlog = false;
+  if (!stream || !viewers.size || ws?.readyState !== 1) return;
+  const mime = pickMime(stream.getAudioTracks().length > 0);
+  if (!mime) { toast('Questo browser non può inviare video via USB'); return; }
+  const opts = { mimeType: mime, videoBitsPerSecond: (RES[cfg.res] || RES[1080])[2], audioBitsPerSecond: 128000, videoKeyFrameIntervalDuration: 1000 };
+  try { recorder = new MediaRecorder(stream, opts); } catch { recorder = new MediaRecorder(stream, { mimeType: mime }); }
+  send({ type: 'media-start', mime });
+  recorder.ondataavailable = (e) => {
+    if (!e.data.size || ws?.readyState !== 1) return;
+    // If the cable link falls behind, start again from a keyframe instead of sending a broken stream.
+    if (ws.bufferedAmount > 6 * 1024 * 1024) { if (!backlog) { backlog = true; setTimeout(restartRecorder, 1500); } return; }
+    if (!backlog) ws.send(e.data);
+  };
+  recorder.start(100);
+}
+
+async function streamChanged(old) {
+  if (usb) return restartRecorder();
+  // Viewers that joined before the camera was ready have no peer connection yet: create it now.
+  for (const vid of viewers) if (!peers.has(vid)) createPeer(vid).catch(() => {});
+  // Wi-Fi: swap tracks in place; renegotiate only when the set of tracks changed (e.g. microphone added).
+  for (const [vid, pc] of peers) {
+    const senders = pc.getSenders();
+    const kinds = senders.map((s) => s.track?.kind).filter(Boolean).sort().join();
+    const next = stream.getTracks().map((t) => t.kind).sort().join();
+    if (kinds !== next || !old) { createPeer(vid); continue; }
+    for (const s of senders) {
+      const t = stream.getTracks().find((x) => x.kind === s.track?.kind);
+      if (t) await s.replaceTrack(t).catch(() => createPeer(vid));
+    }
+    tuneBitrate(pc);
+  }
+}
+
+// ---------------------------------------------------------------- remote control from the PC
+async function applyCommand(cmd) {
+  if (cmd.camera) cfg.facing = cmd.camera === 'toggle' ? (cfg.facing === 'user' ? 'environment' : 'user') : cmd.camera === 'front' ? 'user' : 'environment';
+  if (cmd.res && RES[cmd.res]) cfg.res = Number(cmd.res);
+  if (cmd.fps && [24, 25, 30, 50, 60].includes(Number(cmd.fps))) cfg.fps = Number(cmd.fps);
+  mem.set('facing', cfg.facing); mem.set('res', cfg.res); mem.set('fps', cfg.fps);
+  if (cmd.camera || cmd.res || cmd.fps) await startCamera().catch((e) => toast(e.message));
+  if ('mic' in cmd) await setMic(cmd.mic);
+  if ('torch' in cmd) await setTorch(cmd.torch);
+  if ('zoom' in cmd) await setZoom(cmd.zoom);
+  if ('dim' in cmd) $('#dim').hidden = !cmd.dim;
+}
+
+// ---------------------------------------------------------------- hub connection
+const send = (o) => { if (ws?.readyState === 1) ws.send(JSON.stringify(o)); };
+function sendStatus() {
+  const vt = stream?.getVideoTracks()[0];
+  const st = vt?.getSettings() || {};
+  const caps = vt?.getCapabilities?.() || {};
+  send({
+    type: 'status', name: cfg.name, running: !!stream, hidden: document.visibilityState !== 'visible',
+    camera: cfg.facing === 'user' ? 'front' : 'back', width: st.width || null, height: st.height || null,
+    fps: Math.round(st.frameRate || 0) || null, res: cfg.res, mic: cfg.mic && !!stream?.getAudioTracks().length,
+    torch: torchOn, torchAvailable: !!caps.torch, zoom: st.zoom || null, zoomMin: caps.zoom?.min ?? null, zoomMax: caps.zoom?.max ?? null,
+    battery: battery ? Math.round(battery.level * 100) : null, charging: battery ? battery.charging : null, viewers: viewers.size,
+  });
+}
+setInterval(sendStatus, 10000);
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/cam?role=phone&code=${encodeURIComponent(code)}`);
+  let wasOpen = false;
+  ws.onopen = () => {
+    wasOpen = true; opened = true; failures = 0;
+    send({ type: 'hello', id: phoneId, name: cfg.name, transport });
+    updatePill();
+  };
+  ws.onmessage = async (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === 'welcome') { if (m.transport) { transport = m.transport; usb = transport === 'ws'; linkInfo(); updateInfo(); } sendStatus(); }
+    else if (m.type === 'viewer-join') { viewers.add(m.vid); if (usb) restartRecorder(); else createPeer(m.vid).catch((e) => toast(e.message)); }
+    else if (m.type === 'viewer-leave') { viewers.delete(m.vid); peers.get(m.vid)?.close(); peers.delete(m.vid); if (usb && !viewers.size) stopRecorder(); }
+    else if (m.type === 'signal') onSignal(m.from, m.data).catch(() => {});
+    else if (m.type === 'command') applyCommand(m.cmd || {}).catch(() => {});
+    else if (m.type === 'error') toast(m.message);
+    updatePill(); sendStatus();
+  };
+  ws.onclose = (ev) => {
+    viewers.clear();
+    for (const pc of peers.values()) pc.close();
+    peers.clear();
+    stopRecorder();
+    if (!wasOpen) failures++;
+    if (failures >= 3 && !opened) { showPair('Codice non valido o fotocamera disattivata su LiberaCast. Controlla il codice sul PC.'); return; }
+    updatePill();
+    setTimeout(connect, Math.min(8000, 800 * 2 ** Math.min(failures, 4)));
+    if (ev.code === 4001) toast('Il PC ha cambiato il codice di collegamento');
+  };
+}
+
+// ---------------------------------------------------------------- page setup
+function linkInfo() {
+  $('#link-info').textContent = usb ? 'Collegato con il cavo USB: il video viaggia nel cavo, senza Wi-Fi.'
+    : `Collegato via Wi-Fi a ${location.hostname}. Con il Wi-Fi lento usa il cavo USB (vedi la pagina "Fotocamera telefono" sul PC).`;
+}
+
+function showPair(error = '') {
+  $('#main').hidden = true;
+  $('#pair').hidden = false;
+  $('#pair-error').textContent = error;
+  $('#pair-code').value = code || '';
+}
+
+function init() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) { $('#insecure').hidden = false; pill('Pagina non sicura', 'err'); return; }
+  if (!code) { showPair(); pill('Da collegare', 'warn'); return; }
+  mem.set('code', code);
+  $('#pair').hidden = true;
+  $('#main').hidden = false;
+  $('#name').value = cfg.name;
+  linkInfo();
+  updateInfo();
+  connect();
+  navigator.getBattery?.().then((b) => { battery = b; b.addEventListener('levelchange', sendStatus); b.addEventListener('chargingchange', sendStatus); }).catch(() => {});
+  // Browsers usually allow the camera without a tap; if not, the start button stays visible.
+  startCamera().catch(() => { $('#start').hidden = false; });
+}
+
+$('#pair-form').onsubmit = (e) => {
+  e.preventDefault();
+  code = $('#pair-code').value.trim();
+  failures = 0; opened = false;
+  history.replaceState(null, '', `/c/${encodeURIComponent(code)}`);
+  init();
+};
+$('#start').onclick = () => startCamera().catch((e) => toast(`Fotocamera non disponibile: ${e.message}`, 6000));
+$('#flip').onclick = () => applyCommand({ camera: 'toggle' });
+$('#mic').onclick = () => setMic(!cfg.mic);
+$('#torch').onclick = () => setTorch(!torchOn);
+$('#dim-btn').onclick = () => { $('#dim').hidden = false; };
+$('#dim').onclick = () => { $('#dim').hidden = true; };
+$('#res').onchange = (e) => applyCommand({ res: Number(e.target.value) });
+$('#fps').onchange = (e) => applyCommand({ fps: Number(e.target.value) });
+$('#zoom').oninput = (e) => setZoom(e.target.value);
+$('#name').onchange = (e) => { cfg.name = e.target.value.trim() || defaultName(); mem.set('name', cfg.name); sendStatus(); };
+
+init();

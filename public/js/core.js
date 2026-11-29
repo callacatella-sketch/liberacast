@@ -60,7 +60,7 @@ export async function refreshAccounts() {
 
 export function connectEvents() {
   const es = new EventSource('/api/events');
-  for (const type of ['live', 'media', 'media:deleted', 'post', 'post:deleted', 'vod', 'chat', 'chat:status', 'accounts', 'log']) {
+  for (const type of ['live', 'media', 'media:deleted', 'post', 'post:deleted', 'vod', 'chat', 'chat:status', 'accounts', 'log', 'cam']) {
     es.addEventListener(type, (e) => {
       const detail = JSON.parse(e.data);
       if (type === 'live') store.live[detail.streamId] = detail;
@@ -161,6 +161,7 @@ const ICONS = {
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
   image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>',
   film: '<rect x="2" y="2" width="20" height="20" rx="2.2"/><path d="M7 2v20M17 2v20M2 12h20M2 7h5M2 17h5M17 17h5M17 7h5"/>',
+  phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>',
   monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
   zap: '<path d="M13 2 3 14h9l-1 8 10-12h-9z"/>',

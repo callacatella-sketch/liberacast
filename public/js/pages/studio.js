@@ -1,5 +1,8 @@
 // Browser Studio: camera + screen + mic composited on a canvas, streamed to the server.
 import { api, esc, fmt, icon, pf, store, toast, toastErr } from '../core.js';
+import { connectCam } from '/cam/client.js';
+
+const PHONE = '__phone__'; // LiberaCast Cam: a phone used as webcam (Wi-Fi or USB)
 
 export const title = 'Studio';
 
@@ -66,11 +69,21 @@ export async function render(el, ctx) {
       sel.innerHTML = `<option value="">${off}</option>${devs.filter((d) => d.kind === kind).map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === current ? 'selected' : ''}>${esc(d.label || `${kind} ${i + 1}`)}</option>`).join('')}`;
     };
     fill(el.querySelector('#cam-sel'), 'videoinput', s.camId, 'Camera disattivata');
+    el.querySelector('#cam-sel').insertAdjacentHTML('beforeend', `<option value="${PHONE}" ${s.camId === PHONE ? 'selected' : ''}>📱 Telefono (LiberaCast Cam)</option>`);
     fill(el.querySelector('#mic-sel'), 'audioinput', s.micId, 'Microfono disattivato');
   }
   async function setCam(id) {
     s.cam?.getTracks().forEach((t) => t.stop());
+    s.phoneCam?.close(); s.phoneCam = null;
+    camVideo.srcObject = null; camVideo.removeAttribute('src');
     s.cam = null; s.camId = id;
+    if (id === PHONE) {
+      // The phone camera plays into camVideo (WebRTC on Wi-Fi, a live WebM stream on USB) and is drawn like any camera.
+      s.cam = { getTracks: () => [] };
+      s.phoneCam = connectCam({ video: camVideo, phone: 'any', label: 'Studio',
+        onState: (st) => { if (st === 'waiting') toast('Collega il telefono dalla pagina «Fotocamera telefono»', 'warn', 6000); } });
+      return;
+    }
     if (id !== '') {
       s.cam = await navigator.mediaDevices.getUserMedia({ video: id ? { deviceId: { exact: id }, width: 1920, height: 1080 } : { width: 1920, height: 1080 } });
       camVideo.srcObject = s.cam;
@@ -278,6 +291,7 @@ export async function render(el, ctx) {
     stopLive();
     worker.terminate();
     for (const st of [s.cam, s.mic, s.screen]) st?.getTracks().forEach((t) => t.stop());
+    s.phoneCam?.close();
     actx.close();
   });
 }
