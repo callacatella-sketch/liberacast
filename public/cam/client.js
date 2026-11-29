@@ -164,7 +164,7 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
         // a later matte exists (this frame was skipped by the AI) or it waited long enough: use the newest older one
         const later = n.lastMatte && n.lastMatte.ts > f.ts;
         if (!later && now - f.t < MATTE_WAIT && n.queue.length < 6) break;
-        for (const m of n.mattes.values()) if (m.ts <= f.ts && (!matte || m.ts > matte.ts)) matte = m;
+        for (const m of n.mattes.values()) if (!matte || Math.abs(m.ts - f.ts) < Math.abs(matte.ts - f.ts)) matte = m;
         matte ||= n.lastMatte;
       }
       n.queue.shift();

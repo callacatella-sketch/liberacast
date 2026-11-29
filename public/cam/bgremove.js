@@ -654,7 +654,7 @@ export function startBackgroundRemoval({
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, matte.w, matte.h, 0, gl.RED, gl.UNSIGNED_BYTE, matte.data);
           gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
           masks.reverse();
-          temporalPass(pcTex, masks[0], masks[1], firstMask, false, 0.6);
+          temporalPass(pcTex, masks[0], masks[1], true, false, 1); // as is: RVM is stable by itself, blending would lag
           firstMask = false;
           maskReady = true;
           stats.engine = 'rvm-pc'; stats.delegate = 'PC';

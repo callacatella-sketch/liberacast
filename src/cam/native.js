@@ -132,9 +132,18 @@ class Session {
 
   send(o) { if (this.sock && !this.sock.destroyed) this.sock.write(json(o)); }
 
+  // Frame rate actually captured. While the PC computes background mattes, 30 fps unless the user picked 60 with the
+  // background removal on: then every frame gets its own matte (exact outline, no lag) and, in a dim room, the sensor
+  // gets twice the light per frame.
+  captureFps() {
+    if (this.matting && this.opts.matteFps) return this.opts.matteFps;
+    if (this.matting) return 30;
+    return Number(this.opts.fps) >= 50 ? 60 : 30;
+  }
+
   capture() {
     const [w, h] = SIZES[this.opts.res] || SIZES[1080];
-    const fps = Number(this.opts.fps) >= 50 ? 60 : 30;
+    const fps = this.captureFps();
     const bitrate = this.opts.bitrate || (fps === 60 ? 12_000_000 : 8_000_000);
     this.setup = null;
     this.send({ cmd: 'start', camera: this.cameraId(), w, h, fps, bitrate });
@@ -176,7 +185,7 @@ class Session {
   // Raw stream geometry for the PC matting (it turns the picture upright like the viewers do).
   rawMeta() {
     const st = this.started || {};
-    return { width: st.w, height: st.h, rotate: this.rotation(), mirror: !!this.opts.mirror };
+    return { width: st.w, height: st.h, rotate: this.rotation(), mirror: !!this.opts.mirror, fps: st.fps };
   }
 
   updateMatting() {
@@ -197,9 +206,11 @@ class Session {
       this.matting.setMeta(this.rawMeta());
       if (this.setup) this.matting.setup(this.setup.subarray(1));
       this.askKey();
+      if (this.started && this.started.fps !== this.captureFps()) this.capture();
     } else if (!want && this.matting) {
       this.matting.stop();
       this.matting = null;
+      if (this.started && this.started.fps !== this.captureFps()) this.capture();
     }
     this.publish();
   }
@@ -273,7 +284,7 @@ class Session {
       torch: !!this.status.torch, torchAvailable: !!cam.torch, lightKind: cam.torch ? 'led' : null,
       zoom: this.opts.zoom, zoomMin: cam.zoom?.[0] ?? null, zoomMax: cam.zoom?.[1] ?? null,
       lens: 0, lenses: 1, battery: null, charging: null, viewers: this.phone?.viewers ?? 0, error: this.error,
-      matte: this.matting ? { engine: engineInfo.state, device: engineInfo.device, ms: engineInfo.ms, fps: null, frames: this.matting.stats.frames, mattes: this.matting.stats.mattes } : null,
+      matte: this.matting ? { engine: engineInfo.state, device: engineInfo.device, warmMs: engineInfo.ms, ...this.matting.stats } : null,
     });
   }
 
@@ -295,7 +306,11 @@ class Session {
     if (c.keyframe) this.askKey();
     if (c.camera) { this.opts.camera = c.camera === 'toggle' ? (this.opts.camera === 'front' ? 'back' : 'front') : c.camera === 'front' ? 'front' : 'back'; this.opts.rotate = null; restart = true; }
     if (c.res && SIZES[c.res]) { this.opts.res = Number(c.res); restart = true; }
-    if (c.fps) { this.opts.fps = Number(c.fps) >= 50 ? 60 : 30; restart = true; }
+    if (c.fps) {
+      const f = Number(c.fps) >= 50 ? 60 : 30;
+      if (this.matting) this.opts.matteFps = f; else this.opts.fps = f; // with mattes on, remember it apart
+      restart = true;
+    }
     if ('torch' in c) { this.opts.torch = !!c.torch; this.send({ cmd: 'torch', on: !!c.torch }); }
     if ('zoom' in c) { this.opts.zoom = Number(c.zoom) || 1; this.send({ cmd: 'zoom', ratio: this.opts.zoom }); }
     if ('ev' in c) this.send({ cmd: 'ev', value: Number(c.ev) || 0 });
