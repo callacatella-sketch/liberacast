@@ -149,12 +149,15 @@ export async function render(el, ctx) {
 
   function attachPreview() {
     const video = el.querySelector('#preview');
-    const badge = el.querySelector('#pv-badge');
     if (!video) { cam?.close(); cam = null; return; }
     if (cam) cam.close();
     cam = connectCam({
       video, phone: selected, label: 'Dashboard',
-      onState: (s, info) => { badge.textContent = s === 'live' ? `● ${info?.transport === 'ws' ? 'USB' : 'Wi-Fi'}` : s === 'waiting' ? 'In attesa del telefono…' : s === 'error' ? `⚠️ ${info?.message || ''}` : 'Collegamento…'; },
+      onState: (s, info) => {
+        // The phone card is redrawn when the phone status changes: always look the badge up again.
+        const badge = el.querySelector('#pv-badge');
+        if (!badge) return;
+        badge.textContent = s === 'live' ? `● ${info?.transport === 'ws' ? 'USB' : 'Wi-Fi'}` : s === 'waiting' ? 'In attesa del telefono…' : s === 'error' ? `⚠️ ${info?.message || ''}` : 'Collegamento…'; },
       onPhones: (list) => {
         const before = JSON.stringify(phones.map((x) => [x.id, x.status]));
         phones = list;
