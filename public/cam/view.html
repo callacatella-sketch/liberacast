@@ -11,7 +11,8 @@
      bg=remove: the person on a transparent background (green screen without a green screen); bg=blur: blurred background;
      bg=image&bgimg=<address of an image>: a picture behind the person.
      frame=auto (default with bg): zooms on the person so they fill the box, standing on its bottom edge; frame=bust: head to
-     mid-chest; frame=off: whole image. ai=best: Robust Video Matting on WebGPU (finest edges, no flicker) once it proves fast
+     mid-chest; frame=off: whole image. With a native USB phone the mattes come from LiberaCast itself (Robust Video Matting on the PC's GPU,
+     DirectML) unless ai=fast. ai=best: Robust Video Matting on WebGPU (finest edges, no flicker) once it proves fast
      enough on this GPU; until then, and where WebGPU is missing, the fast engine (MediaPipe, default) is used.
      frame=auto also works without bg (original background, framing only). seg=cpu: segmentation on the CPU (default gpu, with CPU fallback). -->
 <style>
@@ -75,7 +76,10 @@
     }
   }
 
+  const pcMatte = !!bg && q.get('ai') !== 'fast'; // native phones: mattes computed by LiberaCast on the PC's GPU
   const cam = connectCam({
+    wantMatte: pcMatte,
+    onFrame: pcMatte ? (frame, meta, matte) => (window.liberacastBg ? window.liberacastBg.pushFrame(frame, meta, matte) : frame.close()) : null,
     video, token: q.get('token') || '', phone: q.get('phone') || 'any', label: q.get('label') || 'OBS',
     onState(s, info) {
       wait.style.display = showWait && s !== 'live' ? 'block' : 'none';

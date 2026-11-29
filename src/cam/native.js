@@ -14,6 +14,7 @@ import { config } from '../config.js';
 import { log } from '../events.js';
 import { adbStatus, findAdb } from './adb.js';
 import { addVirtualPhone, commandPhones, phonesByTransport } from './hub.js';
+import { engineInfo, Matting } from './matting.js';
 
 const JAR = path.join(config.root, 'vendor', 'liberacast-cam', 'liberacast-cam.jar');
 const REMOTE_JAR = '/data/local/tmp/liberacast-cam.jar';
@@ -64,6 +65,7 @@ class Session {
     this.buf = Buffer.alloc(0);
     this.lastKeyAsk = 0;
     this.stopping = false;
+    this.matting = null; // background mattes computed on this PC, while some viewer wants them
   }
 
   cameraId() {
@@ -157,16 +159,49 @@ class Session {
 
   // Viewer messages: [2][setup] and [3][timestamp][flags][data] — the socket frame without the 4-byte length.
   onSetup(payload) {
+    this.matting?.setup(payload);
     this.setup = Buffer.concat([Buffer.from([2]), payload]);
     this.phone?.sendMedia(this.setup, { setup: true });
   }
 
   onVideo(payload) {
+    if (this.matting && this.matting.video(payload.readBigUInt64BE(0), (payload[8] & 1) === 1, payload.subarray(9))) this.askKey();
     if (!this.phone || !this.phone.viewers) return;
     const key = (payload[8] & 1) === 1;
     const msg = Buffer.concat([Buffer.from([3]), payload]);
     const wantKey = this.phone.sendMedia(msg, { key });
     if (wantKey) this.askKey();
+  }
+
+  // Raw stream geometry for the PC matting (it turns the picture upright like the viewers do).
+  rawMeta() {
+    const st = this.started || {};
+    return { width: st.w, height: st.h, rotate: this.rotation(), mirror: !!this.opts.mirror };
+  }
+
+  updateMatting() {
+    const want = !!(this.phone && this.started && this.phone.matteViewers > 0 && !this.stopping);
+    if (want && !this.matting) {
+      this.matting = new Matting({
+        name: this.model,
+        onMatte: (pts, w, h, alpha) => {
+          const buf = Buffer.alloc(13 + alpha.length);
+          buf[0] = 4;
+          buf.writeBigUInt64BE(BigInt(pts), 1);
+          buf.writeUInt16BE(w, 9);
+          buf.writeUInt16BE(h, 11);
+          buf.set(alpha, 13);
+          this.phone?.sendMatte(buf);
+        },
+      });
+      this.matting.setMeta(this.rawMeta());
+      if (this.setup) this.matting.setup(this.setup.subarray(1));
+      this.askKey();
+    } else if (!want && this.matting) {
+      this.matting.stop();
+      this.matting = null;
+    }
+    this.publish();
   }
 
   askKey() {
@@ -195,6 +230,8 @@ class Session {
       log('info', 'cam', `USB nativo: ${this.model} ${m.w}×${m.h} a ${m.fps} fps${m.highSpeed ? ' (sensore ad alta velocità)' : ''}`);
       this.phone?.mediaStart(this.meta());
       if (this.setup) this.phone?.sendMedia(this.setup, { setup: true });
+      this.matting?.setMeta(this.rawMeta());
+      setTimeout(() => this.updateMatting(), 0);
       if (this.opts.torch) this.send({ cmd: 'torch', on: true });
       if (this.opts.zoom > 1) this.send({ cmd: 'zoom', ratio: this.opts.zoom });
       this.publish();
@@ -236,6 +273,7 @@ class Session {
       torch: !!this.status.torch, torchAvailable: !!cam.torch, lightKind: cam.torch ? 'led' : null,
       zoom: this.opts.zoom, zoomMin: cam.zoom?.[0] ?? null, zoomMax: cam.zoom?.[1] ?? null,
       lens: 0, lenses: 1, battery: null, charging: null, viewers: this.phone?.viewers ?? 0, error: this.error,
+      matte: this.matting ? { engine: engineInfo.state, device: engineInfo.device, ms: engineInfo.ms, fps: null, frames: this.matting.stats.frames, mattes: this.matting.stats.mattes } : null,
     });
   }
 
@@ -247,10 +285,10 @@ class Session {
         if (this.setup) this.phone?.sendMedia(this.setup, { setup: true, vid: m.vid });
         this.askKey();
       }
-      setTimeout(() => this.publish(), 50);
+      setTimeout(() => this.updateMatting(), 50);
       return;
     }
-    if (m.type === 'viewer-leave') { setTimeout(() => this.publish(), 50); return; }
+    if (m.type === 'viewer-leave' || m.type === 'matte-viewers') { setTimeout(() => this.updateMatting(), 50); return; }
     if (m.type !== 'command' || !m.cmd) return;
     const c = m.cmd;
     let restart = false;
@@ -264,9 +302,11 @@ class Session {
     if ('rotate' in c) {
       this.opts.rotate = c.rotate === 'next' ? (this.rotation() + 90) % 360 : ((Number(c.rotate) % 360) + 360) % 360;
       this.phone?.mediaMeta(this.meta());
+      this.matting?.setMeta(this.rawMeta());
+      this.askKey();
       this.publish();
     }
-    if ('mirror' in c) { this.opts.mirror = !!c.mirror; this.phone?.mediaMeta(this.meta()); }
+    if ('mirror' in c) { this.opts.mirror = !!c.mirror; this.phone?.mediaMeta(this.meta()); this.matting?.setMeta(this.rawMeta()); this.askKey(); }
     if (restart) { this.opts.torch = false; this.capture(); }
   }
 
@@ -282,6 +322,8 @@ class Session {
     this.stopping = true;
     if (!keepError) this.state = 'stopped';
     try { this.send({ cmd: 'stop' }); } catch { /* ignore */ }
+    this.matting?.stop();
+    this.matting = null;
     this.sock?.destroy();
     this.phone?.close();
     this.phone = null;

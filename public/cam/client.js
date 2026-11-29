@@ -7,7 +7,9 @@
 //   const cam = connectCam({ video, token, phone: 'any', label: 'OBS', onState, onPhones });
 //   cam.command(phoneId, { camera: 'back' });  cam.watch(phoneId);  cam.close();
 
-export function connectCam({ video, token = '', phone = 'any', label = 'Viewer', onState = () => {}, onPhones = () => {} }) {
+// Native mode extras: wantMatte asks LiberaCast for background mattes computed on the PC; onFrame(frame, {rotate, mirror},
+// matte) then receives each decoded VideoFrame together with its own matte (the consumer closes the frame).
+export function connectCam({ video, token = '', phone = 'any', label = 'Viewer', onState = () => {}, onPhones = () => {}, wantMatte = false, onFrame = null }) {
   let ws = null;
   let closed = false;
   let retry = 0;
@@ -32,6 +34,7 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
     }
     if (nat) {
       try { if (nat.dec && nat.dec.state !== 'closed') nat.dec.close(); } catch { /* ignore */ }
+      for (const f of nat.queue) f.frame.close();
       nat.stream.getTracks().forEach((t) => t.stop());
       nat = null;
     }
@@ -132,13 +135,51 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
     const canvas = document.createElement('canvas');
     canvas.width = meta.width || 1920; canvas.height = meta.height || 1080;
     const ctx = canvas.getContext('2d', { alpha: false });
-    nat = { from, canvas, ctx, stream: canvas.captureStream(), meta, config: null, codec: null, dec: null, needKey: true, lastAsk: 0 };
+    nat = { from, canvas, ctx, stream: canvas.captureStream(), meta, config: null, codec: null, dec: null, needKey: true, lastAsk: 0,
+      queue: [], mattes: new Map(), lastMatte: null, lastMatteAt: 0 };
+    if (wantMatte) send({ type: 'want-matte', on: true });
     video.srcObject = nat.stream;
     video.play().catch(() => {});
     setState('live', { transport: 'native' });
   }
+  // PC mattes: a decoded frame waits (briefly) for the matte computed for that very frame, so picture and outline match
+  // exactly even when someone moves fast. Without mattes coming, frames are drawn at once as usual.
+  const MATTE_WAIT = 120; // ms
+  function onMatte(buf) {
+    const n = nat;
+    const dv = new DataView(buf);
+    const m = { ts: Number(dv.getBigUint64(1)), w: dv.getUint16(9), h: dv.getUint16(11), data: new Uint8Array(buf, 13) };
+    n.mattes.set(m.ts, m);
+    if (n.mattes.size > 16) n.mattes.delete(n.mattes.keys().next().value);
+    n.lastMatte = m;
+    n.lastMatteAt = performance.now();
+    releaseFrames(n);
+  }
+  function releaseFrames(n) {
+    const now = performance.now();
+    while (n.queue.length) {
+      const f = n.queue[0];
+      let matte = n.mattes.get(f.ts);
+      if (!matte) {
+        // a later matte exists (this frame was skipped by the AI) or it waited long enough: use the newest older one
+        const later = n.lastMatte && n.lastMatte.ts > f.ts;
+        if (!later && now - f.t < MATTE_WAIT && n.queue.length < 6) break;
+        for (const m of n.mattes.values()) if (m.ts <= f.ts && (!matte || m.ts > matte.ts)) matte = m;
+        matte ||= n.lastMatte;
+      }
+      n.queue.shift();
+      onFrame(f.frame, { rotate: n.meta.rotate || 0, mirror: !!n.meta.mirror }, matte || null);
+    }
+  }
+  setInterval(() => { if (nat?.queue.length) releaseFrames(nat); }, 15);
+
   function drawNative(n, frame) {
     if (nat !== n) { frame.close(); return; }
+    if (onFrame && wantMatte && performance.now() - n.lastMatteAt < 1000) {
+      n.queue.push({ frame, ts: frame.timestamp, t: performance.now() });
+      releaseFrames(n);
+      return;
+    }
     const w = frame.displayWidth; const h = frame.displayHeight;
     const r = (((n.meta.rotate || 0) % 360) + 360) % 360;
     const W = r % 180 ? h : w; const H = r % 180 ? w : h;
@@ -193,7 +234,7 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
     setState('connecting');
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') {
-        if (nat) onNative(ev.data);
+        if (nat) { if (new Uint8Array(ev.data, 0, 1)[0] === 4) onMatte(ev.data); else onNative(ev.data); }
         else if (mse) { mse.queue.push(ev.data); if (mse.queue.length > 120) mse.queue.splice(0, mse.queue.length - 60); pump(); }
         return;
       }

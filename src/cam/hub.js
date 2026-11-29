@@ -27,7 +27,7 @@ export const camWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024
 const MAX_PHONES = 6;
 const MAX_VIEWERS = 24;
 const phones = new Map(); // id -> { ws, id, name, transport, status, connectedAt, ip, mediaStart }
-const viewers = new Map(); // vid -> { ws, vid, want, label, attached, needKey }
+const viewers = new Map(); // vid -> { ws, vid, want, label, attached, needKey, wantMatte }
 
 const send = (ws, o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
 const cleanId = (v, max = 40) => String(v || '').replace(/[^\w-]/g, '').slice(0, max);
@@ -161,6 +161,11 @@ export function addVirtualPhone({ id, name, transport = 'native', onMessage }) {
       }
       return wantKey;
     },
+    get matteViewers() { return attachedViewers().filter((v) => v.wantMatte).length; },
+    // Mattes computed on the PC go only to the viewers that asked for them; a slow one skips some.
+    sendMatte(buf) {
+      for (const v of attachedViewers()) if (v.wantMatte && v.ws.bufferedAmount < 2 * 1024 * 1024) v.ws.send(buf, { binary: true });
+    },
     rename(n) { me.name = cleanText(n) || me.name; broadcastPhones(); },
     close() { fake.readyState = 3; removePhone(me); },
   };
@@ -183,6 +188,11 @@ export function handleViewer(ws) {
     } else if (m.type === 'signal') {
       const p = phones.get(cleanId(m.to));
       if (p && v.attached === p.id) send(p.ws, { type: 'signal', from: v.vid, data: m.data });
+    } else if (m.type === 'want-matte') {
+      // This viewer removes the background and would use mattes computed on the PC (native phones).
+      v.wantMatte = !!m.on;
+      const p = v.attached && phones.get(v.attached);
+      if (p) send(p.ws, { type: 'matte-viewers' });
     } else if (m.type === 'diag') {
       // Errors and a startup report from viewers such as the OBS browser source, which has no visible console.
       const now = Date.now();

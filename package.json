@@ -29,5 +29,8 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "1.22.0"
   }
 }
