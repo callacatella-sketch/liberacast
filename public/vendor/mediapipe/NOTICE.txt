@@ -1,0 +1,4 @@
+selfie_segmenter.tflite — MediaPipe Selfie Segmentation model by Google LLC, Apache License 2.0.
+Source: https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite
+The MediaPipe Tasks Vision library (npm package @mediapipe/tasks-vision, Apache License 2.0) is served from node_modules.
+License text: https://www.apache.org/licenses/LICENSE-2.0

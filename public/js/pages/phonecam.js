@@ -11,7 +11,7 @@ export async function render(el, ctx) {
   let st = await api('/api/cam');
   let selected = 'any';
   let phones = st.phones || [];
-  const obs = { phone: 'any', fit: 'contain', mirror: false, audio: false, wait: true };
+  const obs = { phone: 'any', fit: 'contain', mirror: false, audio: false, wait: true, bg: '' };
   let cam = null;
   let wifiIdx = 0;
 
@@ -29,6 +29,7 @@ export async function render(el, ctx) {
     if (obs.mirror) q.set('mirror', '1');
     if (obs.audio) q.set('audio', '1');
     if (!obs.wait) q.set('wait', '0');
+    if (obs.bg) q.set('bg', obs.bg);
     return `${location.origin}/cam/view.html?${q}`;
   }
 
@@ -108,6 +109,7 @@ export async function render(el, ctx) {
         <label class="field">Telefono<select id="o-phone"><option value="any">Il primo collegato</option>${phones.map((x) => `<option value="${esc(x.id)}" ${obs.phone === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
         <label class="field">Inquadratura<select id="o-fit"><option value="contain" ${obs.fit === 'contain' ? 'selected' : ''}>Intera (con bordi se serve)</option><option value="cover" ${obs.fit === 'cover' ? 'selected' : ''}>Riempi (taglia i bordi)</option></select></label>
       </div>
+      <label class="field">Sfondo <span class="hint">«Rimosso» lascia solo te, su sfondo trasparente: un green screen senza green screen. Funziona con qualsiasi scheda video, anche senza RTX.</span><select id="o-bg"><option value="" ${!obs.bg ? 'selected' : ''}>Originale</option><option value="remove" ${obs.bg === 'remove' ? 'selected' : ''}>Rimosso (green screen virtuale)</option><option value="blur" ${obs.bg === 'blur' ? 'selected' : ''}>Sfocato</option></select></label>
       <div class="row wrap" style="gap:14px">
         <label class="check"><input type="checkbox" id="o-mirror" ${obs.mirror ? 'checked' : ''}> Specchia</label>
         <label class="check"><input type="checkbox" id="o-audio" ${obs.audio ? 'checked' : ''}> Usa il microfono del telefono</label>
@@ -216,7 +218,8 @@ export async function render(el, ctx) {
     if (t.id === 'sel-phone') { selected = t.value; cam?.watch(selected); redrawPhones(); }
     if (t.id === 'wifi-ip') { wifiIdx = Number(t.value); draw(); }
     if (t.dataset.cmdsel) { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { [t.dataset.cmdsel]: Number(t.value) }); }
-    if (['o-phone', 'o-fit', 'o-mirror', 'o-audio', 'o-wait'].includes(t.id)) {
+    if (['o-phone', 'o-fit', 'o-mirror', 'o-audio', 'o-wait', 'o-bg'].includes(t.id)) {
+      obs.bg = el.querySelector('#o-bg').value;
       obs.phone = el.querySelector('#o-phone').value; obs.fit = el.querySelector('#o-fit').value;
       obs.mirror = el.querySelector('#o-mirror').checked; obs.audio = el.querySelector('#o-audio').checked; obs.wait = el.querySelector('#o-wait').checked;
       el.querySelector('#obs-url').value = obsUrl();

@@ -21,6 +21,7 @@
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.2.3",
     "busboy": "^1.6.0",
     "node-media-server": "^2.7.4",
     "ws": "^8.23.1"

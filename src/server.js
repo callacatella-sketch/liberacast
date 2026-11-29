@@ -53,6 +53,9 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       return sendFile(req, res, phonePage);
     }
+    // MediaPipe (Apache-2.0), used by the phone camera background removal: served from node_modules, works offline.
+    const mp = url.pathname.match(/^\/vendor\/mediapipe\/(vision_bundle\.mjs|wasm\/vision_wasm(?:_module)?_internal\.(?:js|wasm))$/);
+    if (mp) return sendFile(req, res, path.join(config.root, 'node_modules', '@mediapipe', 'tasks-vision', mp[1]));
     return serveStatic(req, res, config.publicDir, url.pathname);
   } catch (e) {
     if (res.headersSent) return res.end();

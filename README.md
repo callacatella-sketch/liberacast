@@ -53,7 +53,7 @@ Le scelte di progetto sono spiegate in [docs/DESIGN.md](docs/DESIGN.md).
 - **Più ingest in contemporanea**, ognuno con chiave, destinazioni e impostazioni proprie (per esempio un canale gaming e uno per un cliente).
 - **Registrazione automatica** di ogni diretta nella libreria (`.mkv` durante la diretta, poi `.mp4`).
 - **Anteprima live** nella dashboard (HLS), con bitrate, codec e risoluzione dell'ingest e stato/bitrate di ogni destinazione.
-- **Fotocamera del telefono come webcam (LiberaCast Cam)**: il telefono diventa una webcam per OBS e per lo Studio, via **Wi-Fi** (WebRTC, bassa latenza) o con il **cavo USB** (Android, tramite `adb`). Niente app da installare, fino a 4K, fotocamera frontale/posteriore, microfono, torcia e zoom comandabili dal PC, nessuna filigrana. Vedi [la guida](#fotocamera-del-telefono-come-webcam).
+- **Fotocamera del telefono come webcam (LiberaCast Cam)**: il telefono diventa una webcam per OBS e per lo Studio, via **Wi-Fi** (WebRTC, bassa latenza) o con il **cavo USB** (Android, tramite `adb`). Niente app da installare, fino a 4K, fotocamera frontale/posteriore, microfono, torcia e zoom comandabili dal PC, **sfondo rimosso o sfocato senza green screen** (qualsiasi GPU), nessuna filigrana. Vedi [la guida](#fotocamera-del-telefono-come-webcam).
 - **Studio nel browser**: camera, condivisione schermo, microfono, quattro layout (camera, schermo, schermo + camera, affiancati), titolo e banner in sovrimpressione; uscita a 720p o 1080p. Nessun programma da installare.
 - **Chat unificata**: Twitch (lettura anonima, senza chiavi) e YouTube (tramite l'account Google collegato, con risposta dalla dashboard). Si avvia da sola quando vai in diretta. **Overlay per OBS** su `/overlay/chat`.
 - **Video programmati** (Upload & Stream): un video della libreria va in diretta da solo all'orario scelto su tutte le destinazioni dell'ingest, anche in loop e con **replica giornaliera o settimanale** (comodo per i `[REPLAY]` fissi).
@@ -256,6 +256,8 @@ LiberaCast Cam trasforma il telefono in una webcam, gratis, come fanno app a pag
 **Via cavo USB** (Android, consigliato con un Wi-Fi lento): serve `adb`, lo strumento gratuito di Google (`winget install Google.PlatformTools` su Windows, `brew install android-platform-tools` su macOS, `sudo apt install adb` su Linux). Sul telefono attiva **Opzioni sviluppatore → Debug USB** e collega il cavo: LiberaCast apre da solo il tunnel (`adb reverse`) e con **Apri sul telefono** avvia la pagina della fotocamera. Il video viaggia nel cavo, senza Wi-Fi e senza avvisi di certificato.
 
 **In OBS**: aggiungi una sorgente **Browser** con il link mostrato nella pagina (larghezza 1920, altezza 1080; spunta «Controlla l'audio tramite OBS» se usi il microfono del telefono). **Nello Studio**: scegli «📱 Telefono (LiberaCast Cam)» come camera.
+
+**Sfondo rimosso (green screen senza green screen)**: nella pagina scegli «Sfondo: Rimosso» e il link per OBS mostra solo te, su sfondo trasparente (oppure «Sfocato»). Usa il modello open source MediaPipe Selfie Segmentation di Google sulla scheda video del PC, con qualsiasi GPU, anche senza RTX (circa 20 ms per fotogramma su una GTX 1660 Ti); il telefono non fa lavoro in più.
 
 Dal PC puoi cambiare fotocamera, qualità (720p, 1080p, 4K) e fluidità (30/60 fps), accendere torcia e microfono, regolare lo zoom e oscurare lo schermo del telefono per risparmiare batteria. Tieni la pagina aperta sul telefono, collega il caricabatterie nelle dirette lunghe e attiva «Non disturbare».
 
