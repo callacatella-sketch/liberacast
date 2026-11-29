@@ -98,6 +98,9 @@ export function handlePhone(ws, req, transport) {
     if (m.type === 'signal') {
       const v = viewers.get(cleanId(m.to));
       if (v) send(v.ws, { type: 'signal', from: me.id, data: m.data });
+    } else if (m.type === 'native-command') {
+      // The browser page of a phone in native mode: its buttons drive the native session (same phone, other program).
+      if (m.cmd && typeof m.cmd === 'object') for (const p of phones.values()) if (p.transport === 'native') send(p.ws, { type: 'command', cmd: m.cmd });
     } else if (m.type === 'media-start') {
       me.mediaStart = { mime: cleanText(m.mime, 120) };
       for (const v of viewers.values()) if (v.attached === me.id) send(v.ws, { type: 'media-start', from: me.id, mime: me.mediaStart.mime });

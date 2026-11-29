@@ -5,7 +5,7 @@ import { connectCam } from '/cam/client.js';
 
 export const title = 'Fotocamera telefono';
 
-const PHONE_LABEL = (p) => `${p.name}${p.transport === 'ws' ? ' · USB' : ' · Wi-Fi'}`;
+const PHONE_LABEL = (p) => `${p.name}${p.transport === 'native' ? '' : p.transport === 'ws' ? (p.status?.released ? ' · USB, in pausa (modalità nativa attiva)' : ' · USB') : ' · Wi-Fi'}`;
 
 export async function render(el, ctx) {
   let st = await api('/api/cam');
@@ -86,8 +86,15 @@ export async function render(el, ctx) {
     </div></div>`;
   }
 
+  // The phone shown and controlled: the one picked, else a native-mode one (started on purpose), else one with its camera
+  // running (a browser page that handed its camera to native mode has nothing to control).
+  function currentPhone() {
+    return phones.find((x) => x.id === selected) || phones.find((x) => x.transport === 'native')
+      || phones.find((x) => !x.status?.released) || phones[0];
+  }
+
   function phoneCard() {
-    const p = phones.find((x) => x.id === selected) || phones[0];
+    const p = currentPhone();
     const s = p?.status || {};
     const controls = p ? `<div class="row wrap" style="gap:8px">
         <button class="btn sm" data-cmd='{"camera":"toggle"}'>${icon('refresh', 14)} ${s.camera === 'front' ? 'Passa alla posteriore' : 'Passa alla frontale'}</button>
@@ -211,7 +218,7 @@ export async function render(el, ctx) {
     if (!b) return;
     if (b.dataset.copy) copyText(b.dataset.copy);
     if (b.id === 'copy-obs') copyText(obsUrl(), 'Link per OBS copiato');
-    if (b.dataset.cmd) { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, JSON.parse(b.dataset.cmd)); }
+    if (b.dataset.cmd) { const p = currentPhone(); if (p) cam?.command(p.id, JSON.parse(b.dataset.cmd)); }
     if (b.dataset.native || b.dataset.nativeStop) {
       const serial = b.dataset.native || b.dataset.nativeStop;
       b.disabled = true;
@@ -233,7 +240,7 @@ export async function render(el, ctx) {
     const t = e.target;
     if (t.id === 'sel-phone') { selected = t.value; cam?.watch(selected); redrawPhones(); }
     if (t.id === 'wifi-ip') { wifiIdx = Number(t.value); draw(); }
-    if (t.dataset.cmdsel) { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { [t.dataset.cmdsel]: Number(t.value) }); }
+    if (t.dataset.cmdsel) { const p = currentPhone(); if (p) cam?.command(p.id, { [t.dataset.cmdsel]: Number(t.value) }); }
     if (['o-phone', 'o-fit', 'o-mirror', 'o-audio', 'o-wait', 'o-bg', 'o-ai'].includes(t.id)) {
       obs.bg = el.querySelector('#o-bg').value;
       obs.ai = el.querySelector('#o-ai').value;
@@ -243,8 +250,8 @@ export async function render(el, ctx) {
     }
   });
   el.addEventListener('input', (e) => {
-    if (e.target.id === 'zoom') { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { zoom: Number(e.target.value) }); }
-    if (e.target.id === 'light') { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { light: Number(e.target.value) }); }
+    if (e.target.id === 'zoom') { const p = currentPhone(); if (p) cam?.command(p.id, { zoom: Number(e.target.value) }); }
+    if (e.target.id === 'light') { const p = currentPhone(); if (p) cam?.command(p.id, { light: Number(e.target.value) }); }
   });
 
   // USB devices come and go: refresh that card every few seconds.

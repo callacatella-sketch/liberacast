@@ -60,7 +60,7 @@ function updateInfo() {
   $('#info').textContent = v ? `${ow}×${oh}${cfg.rotate ? ` · ruotata ${cfg.rotate}°` : ''} · ${fpsReal ?? Math.round(st.frameRate || cfg.fps)} fps · ${usb ? 'USB' : 'Wi-Fi'}${usb && recorder ? ` · ${/mp4/.test(recorder.mimeType) ? 'H.264' : 'WebM'}` : ''}` : '';
   $('#flip').querySelector('span').textContent = cfg.facing === 'user' ? '🤳' : '📷';
   $('#mic').classList.toggle('off', !cfg.mic);
-  $('#torch').classList.toggle('on', torchOn);
+  $('#torch').classList.toggle('on', released ? nativeTorch : torchOn);
   $('#torch').lastChild.textContent = lightKind() === 'screen' ? 'Luce schermo' : 'Torcia';
   $('#light').value = String(cfg.light); $('#light2').value = String(cfg.light);
   $('#light-val').textContent = `${cfg.light}%`;
@@ -163,13 +163,25 @@ function releaseCamera() {
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
   torchOn = false;
+  nativeTorch = false;
   $('#pv').srcObject = null;
   $('#released').hidden = false;
   updateInfo(); updatePill(); sendStatus();
+  nativeButtons();
+}
+// While native mode runs, Torch, Switch and Rotate on this page drive it (through LiberaCast).
+let nativeTorch = false;
+const nativeCmd = (cmd) => send({ type: 'native-command', cmd });
+function nativeButtons() {
+  for (const id of ['torch', 'flip', 'rotate-btn']) $('#' + id).disabled = false;
+  $('#torch').lastChild.textContent = 'Torcia';
+  $('#torch').classList.toggle('on', nativeTorch);
+  for (const id of ['mic', 'dim-btn']) $('#' + id).disabled = false;
 }
 async function resumeCamera() {
   if (!released) return;
   released = false;
+  nativeTorch = false;
   $('#released').hidden = true;
   await startCamera().catch((e) => toast(e.message));
 }
@@ -556,9 +568,14 @@ $('#pair-form').onsubmit = (e) => {
   init();
 };
 $('#start').onclick = () => startCamera().catch((e) => toast(`Fotocamera non disponibile: ${e.message}`, 6000));
-$('#flip').onclick = () => applyCommand({ camera: 'toggle' });
+$('#flip').onclick = () => (released ? (nativeTorch = false, nativeCmd({ camera: 'toggle' }), nativeButtons()) : applyCommand({ camera: 'toggle' }));
 $('#mic').onclick = () => setMic(!cfg.mic);
-$('#torch').onclick = () => setTorch(!torchOn);
+$('#torch').onclick = () => {
+  if (!released) return setTorch(!torchOn);
+  nativeTorch = !nativeTorch;
+  nativeCmd({ torch: nativeTorch });
+  nativeButtons();
+};
 $('#light').oninput = (e) => setLight(e.target.value);
 $('#light2').oninput = (e) => setLight(e.target.value);
 $('#light-off').onclick = () => setTorch(false);
@@ -569,7 +586,7 @@ $('#fps').onchange = (e) => applyCommand({ fps: Number(e.target.value) });
 $('#zoom').oninput = (e) => setZoom(e.target.value);
 $('#lens').onchange = (e) => applyCommand({ lens: e.target.value });
 $('#rotate').onchange = (e) => setRotation(Number(e.target.value));
-$('#rotate-btn').onclick = () => setRotation(cfg.rotate + 90);
+$('#rotate-btn').onclick = () => (released ? nativeCmd({ rotate: 'next' }) : setRotation(cfg.rotate + 90));
 $('#name').onchange = (e) => { cfg.name = e.target.value.trim() || defaultName(); mem.set('name', cfg.name); sendStatus(); };
 
 init();
