@@ -28,6 +28,18 @@ const CANNOT_POST = {
 const json = (token) => bearer(token, { 'Content-Type': 'application/json; charset=UTF-8' });
 const yes = (v) => v === true || v === 'true' || v === 'on' || v === 1 || v === '1';
 
+// TikTok counts the title limit in UTF-16 units (emoji count double): cut on whole characters to stay within it.
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+function fitUtf16(text = '', max = 2200) {
+  if (text.length <= max) return text;
+  let out = '';
+  for (const { segment } of graphemes.segment(text)) {
+    if (out.length + segment.length > max - 1) break;
+    out += segment;
+  }
+  return `${out}…`;
+}
+
 // Latest creator info, normalized for the composer. Never throws for "cannot post now": returns canPost=false.
 export async function creatorInfo(token) {
   try {
@@ -60,7 +72,8 @@ export function directPostInfo(info, options, { caption, duration }) {
   }
   const privacy = options.privacy || '';
   if (!privacy) throw new Error('Scegli chi può vedere il video su TikTok (privacy): non c\'è un valore predefinito.');
-  if (info.privacyOptions.length && !info.privacyOptions.includes(privacy)) {
+  if (!info.privacyOptions.length) throw new Error('TikTok non ha indicato le opzioni di privacy disponibili per questo account: riprova più tardi.');
+  if (!info.privacyOptions.includes(privacy)) {
     throw new Error(`Privacy "${PRIVACY_LABELS[privacy] || privacy}" non disponibile per questo account TikTok. `
       + `Scegli tra: ${info.privacyOptions.map((p) => PRIVACY_LABELS[p] || p).join(', ')}.`);
   }
@@ -72,7 +85,7 @@ export function directPostInfo(info, options, { caption, duration }) {
   }
   if (branded && privacy === 'SELF_ONLY') throw new Error('La visibilità dei contenuti brandizzati non può essere "Solo io".');
   return {
-    title: truncate(caption, 2200),
+    title: fitUtf16(caption, 2200),
     privacy_level: privacy,
     disable_comment: info.commentDisabled || !yes(options.allowComments),
     disable_duet: info.duetDisabled || !yes(options.allowDuet),
@@ -116,7 +129,7 @@ export default {
 
   creatorInfo: ({ token }) => creatorInfo(token),
 
-  async publish({ token, account, media, caption, options }) {
+  async publish({ token, account, post, media, caption, options }) {
     const video = firstOf(media, 'video');
     if (!video) throw new Error('TikTok accetta solo video');
     const size = video.size;
@@ -136,9 +149,13 @@ export default {
       try {
         init = await httpJson(`${API}/post/publish/video/init/`, { method: 'POST', headers, body: JSON.stringify({ post_info, source_info }) });
       } catch (e) {
-        // Apps not yet audited by TikTok may Direct Post only to PRIVATE accounts: fall back to a draft in the
-        // creator's TikTok inbox so automations keep working (the creator reviews and publishes it in the TikTok app).
+        // Apps not yet audited by TikTok may Direct Post only to PRIVATE accounts. Automations (API posts) fall back
+        // to a draft in the creator's TikTok inbox so they keep working; in the composer the creator decides.
         if (e.body?.error?.code !== 'unaudited_client_can_only_post_to_private_accounts') throw e;
+        if (post?.source !== 'api') {
+          throw new Error('La tua app TikTok non è ancora approvata da TikTok: finché non lo è, la pubblicazione diretta '
+            + 'funziona solo su account TikTok privati. Scegli "Invia come bozza" e completa la pubblicazione nell\'app TikTok.');
+        }
         init = await draftInit();
         fellBack = true;
       }
@@ -161,9 +178,18 @@ export default {
     log('info', 'publish', `TikTok · ${who}: video caricato, TikTok lo sta elaborando…`);
 
     // Guideline 5e: follow the post status so the user knows where it is.
+    // The video is already on TikTok at this point: temporary errors and slow processing must never turn into a
+    // failure, or a retry would upload (and post) it twice.
     let last = null;
     const result = await poll(async () => {
-      const { json: s, text } = await http(`${API}/post/publish/status/fetch/`, { method: 'POST', headers, body: JSON.stringify({ publish_id: publishId }) });
+      let s;
+      let text;
+      try {
+        ({ json: s, text } = await http(`${API}/post/publish/status/fetch/`, { method: 'POST', headers, body: JSON.stringify({ publish_id: publishId }) }));
+      } catch (e) {
+        if (!e.status || e.status === 429 || e.status >= 500) return null; // network hiccup, rate limit, TikTok error: retry
+        throw e;
+      }
       const st = s.data?.status;
       if (st !== last) { last = st; log('info', 'publish', `TikTok · ${who}: stato ${st}`); }
       if (st === 'FAILED') throw new Error(`TikTok: ${s.data?.fail_reason || 'pubblicazione fallita'}`);
@@ -172,7 +198,8 @@ export default {
         return { ...s.data, postId: text.match(/"publicaly_available_post_id"\s*:\s*\[\s*"?(\d+)/)?.[1] };
       }
       return null;
-    }, { every: 5000, timeout: 10 * 60 * 1000, label: 'l\'elaborazione TikTok' });
+    }, { every: 5000, timeout: 15 * 60 * 1000, label: 'l\'elaborazione TikTok' })
+      .catch((e) => { if (/^Timeout/.test(e.message)) return { status: 'STILL_PROCESSING' }; throw e; });
 
     const postId = result.postId;
     const inbox = result.status === 'SEND_TO_USER_INBOX';
@@ -180,7 +207,9 @@ export default {
       remoteId: postId || publishId,
       url: postId && account.handle ? `https://www.tiktok.com/@${account.handle}/video/${postId}` : null,
       // Guideline 5d: tell the user the video may need a few minutes before it shows on the profile.
-      note: inbox
+      note: result.status === 'STILL_PROCESSING'
+        ? `Video inviato a TikTok, che lo sta ancora elaborando (publish_id ${publishId}): controlla il profilo o le notifiche TikTok tra qualche minuto. Non ripubblicarlo, per non crearne un doppione.`
+        : inbox
         ? `${fellBack ? 'App TikTok non ancora approvata: inviato come bozza. ' : ''}Apri l'app TikTok (notifiche → bozza) e pubblica. Didascalia da incollare: ${truncate(caption, 300)}`
         : 'Pubblicato. TikTok può impiegare qualche minuto per elaborare il video e mostrarlo sul tuo profilo.',
     };

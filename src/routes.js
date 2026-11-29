@@ -450,9 +450,10 @@ async function compatUpload(req, res) {
       // explicit privacy_level the video goes to the creator's TikTok inbox as a draft, to be finished in the app.
       if (fields.privacy_level) opt.privacy = fields.privacy_level;
       if (!opt.privacy) opt.mode ??= 'draft';
-      // Upload-Post field names and semantics: interactions stay allowed unless disable_* is "true".
+      // Upload-Post field names. TikTok wants every interaction off unless the creator turns it on, so an interaction
+      // is allowed only when the request says so explicitly (disable_comment=false, disable_duet=false, …).
       for (const [f, k] of [['disable_comment', 'allowComments'], ['disable_duet', 'allowDuet'], ['disable_stitch', 'allowStitch']]) {
-        opt[k] ??= String(fields[f] ?? 'false') !== 'true';
+        opt[k] ??= String(fields[f]) === 'false';
       }
       const organic = String(fields.brand_organic_toggle) === 'true';
       const branded = String(fields.brand_content_toggle) === 'true';

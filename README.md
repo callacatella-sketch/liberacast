@@ -147,6 +147,21 @@ Al primo avvio Windows può chiedere di consentire a Node.js l'accesso alla rete
 
 Se FFmpeg non viene trovato (in Impostazioni, accanto a "Percorso FFmpeg", compare "Rilevato: NON TROVATO"), indica il percorso completo di `ffmpeg.exe` in **Impostazioni → Percorso FFmpeg** oppure in `.env` con `FFMPEG_PATH` (vedi [.env.example](.env.example)).
 
+**Avvio automatico in background.** Per tenere LiberaCast sempre acceso (post programmati, script che usano l'API) fallo partire da solo, senza finestre, a ogni accesso a Windows. Dalla cartella del progetto, in PowerShell o nel Prompt dei comandi, senza diritti di amministratore:
+
+```powershell
+# installa e avvia subito
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-autostart.ps1 -Install
+# ferma e rimuove
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-autostart.ps1 -Uninstall
+```
+
+- Crea l'attività pianificata **LiberaCast** del tuo utente: parte all'accesso, viene riavviata se si chiude o va in crash (con un controllo ogni 5 minuti), non ha limiti di durata, gira anche a batteria e solo mentre sei connesso (nessuna password salvata).
+- L'output del server viene aggiunto a `data\liberacast.log` (o nella cartella di `DATA_DIR`). Con `-Status` vedi se è in esecuzione, se la dashboard risponde e le ultime righe del registro.
+- Dopo un aggiornamento, una modifica a `.env` o se sposti la cartella, riesegui `-Install`: riavvia LiberaCast con i file nuovi. Per fermarlo usa `-Uninstall`: se lo termini dall'Utilità di pianificazione riparte entro 5 minuti.
+- Se LiberaCast è già aperto a mano (ad esempio con `avvia-windows.cmd`), l'avvio automatico aspetta e subentra appena lo chiudi.
+- I post programmati partono solo se il PC è acceso: controlla che non vada in sospensione (Impostazioni → Sistema → Alimentazione).
+
 ### Linux
 
 Esempio per Debian/Ubuntu:
@@ -370,6 +385,10 @@ curl -X POST http://localhost:8080/api/v1/upload \
 
 La risposta è il post creato: lo stato per piattaforma è in `targets[]` e si segue con `GET /api/posts/<id>`.
 
+Sono accettati anche i nomi di campo di Upload-Post (`video`, `user`, `platform[]`, `<piattaforma>_title`, `<piattaforma>_description`, `privacyStatus` e `categoryId` per YouTube, `media_type` per Instagram, `scheduled_date`, header `Idempotency-Key`); lo stato si legge con `GET /api/uploadposts/status?request_id=<id>`.
+
+**TikTok** segue le regole di TikTok: senza `privacy_level` (`PUBLIC_TO_EVERYONE`, `MUTUAL_FOLLOW_FRIENDS`, `FOLLOWER_OF_CREATOR`, `SELF_ONLY`) il video va nelle bozze dell'app TikTok invece di essere pubblicato; commenti, Duetti e Stitch restano spenti se non li attivi esplicitamente con `disable_comment=false`, `disable_duet=false`, `disable_stitch=false`; i contenuti commerciali si dichiarano con `brand_organic_toggle=true` (il tuo brand) o `brand_content_toggle=true` (contenuto brandizzato, non compatibile con `SELF_ONLY`).
+
 ### Post in JSON (media già in libreria)
 
 ```bash
@@ -558,6 +577,7 @@ Segnalazioni, test su account reali, traduzioni e pull request sono benvenuti. L
 **Quick start**
 
 - Windows: `winget install OpenJS.NodeJS.LTS` and `winget install Gyan.FFmpeg`, then double-click `avvia-windows.cmd` (or run `npm install && npm start`).
+- Windows autostart (hidden, at every logon, restarted if it stops, output appended to `data\liberacast.log`): `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-autostart.ps1 -Install` (`-Status` to check, `-Uninstall` to stop and remove).
 - Linux: install FFmpeg and Node.js 22+, then `npm install --omit=dev && npm start`.
 - Docker: `mkdir -p data` (on Linux also `sudo chown 1000:1000 data`), then `docker compose up -d`.
 - Open <http://localhost:8080> and choose the admin password on first run.

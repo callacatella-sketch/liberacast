@@ -174,10 +174,16 @@ export async function render(el, ctx) {
     return { o, mode: o.mode || 'direct', privacy: o.privacy || '', commercial, yourBrand: commercial && !!o.yourBrand, branded: commercial && !!o.brandedContent };
   }
 
+  const creatorReq = {};
   async function loadCreator(id) {
+    const req = (creatorReq[id] || 0) + 1;
+    creatorReq[id] = req;
     st.creator[id] = { loading: true };
     renderBody(id); renderPreview();
-    try { st.creator[id] = { info: await api(`/api/accounts/${id}/creator-info`) }; } catch (e) { st.creator[id] = { error: e.message }; }
+    let next;
+    try { next = { info: await api(`/api/accounts/${id}/creator-info`) }; } catch (e) { next = { error: e.message }; }
+    if (creatorReq[id] !== req) return; // a newer request is in flight: keep only the latest answer
+    st.creator[id] = next;
     if (st.targets[id]) { renderBody(id); renderPreview(); }
   }
 
@@ -208,6 +214,8 @@ export async function render(el, ctx) {
       return `<div class="stack tt">${head}${dur}${mode}${title}<div class="callout">${icon('info', 16)}<div>Il video arriva nelle notifiche dell'app TikTok: lì scegli privacy e impostazioni e lo pubblichi. · The video goes to your TikTok inbox, where you finish and post it.</div></div></div>`;
     }
     const opts = info?.privacyOptions || [];
+    // A saved choice the account no longer offers (e.g. it became private) must not look preselected: clear it.
+    if (opts.length && s.privacy && !opts.includes(s.privacy)) { st.targets[id].options.privacy = ''; s.privacy = ''; }
     const privacy = `<label class="field">Chi può vedere questo video · Who can view this video
         <select name="${n('privacy')}" ${opts.length ? '' : 'disabled'}>
           <option value="" disabled ${s.privacy ? '' : 'selected'}>Scegli… · Select</option>
@@ -364,6 +372,11 @@ export async function render(el, ctx) {
     const [kind, id, key] = name.split('.');
     if (!st.targets[id]) return;
     if (kind === 'opt') st.targets[id].options[key] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    // Turning commercial content off forgets "Your brand" / "Branded content", so they never come back hidden or stuck.
+    if (kind === 'opt' && key === 'commercial' && !e.target.checked) {
+      delete st.targets[id].options.yourBrand;
+      delete st.targets[id].options.brandedContent;
+    }
     if (kind === 'cap') st.targets[id].caption = e.target.value;
     if (kind === 'tit') st.targets[id].title = e.target.value;
     // The TikTok panel depends on its own choices (commercial content, privacy, mode): redraw it on change.
