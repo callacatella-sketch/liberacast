@@ -256,7 +256,7 @@ Vai in **Account social → Collega una piattaforma**: ogni scheda contiene le i
 | Piattaforma | Collegamento | Cosa serve | Da sapere |
 |---|---|---|---|
 | YouTube | OAuth (app Google) | progetto Google Cloud con YouTube Data API v3 e client OAuth "Applicazione web" | solo video; con un'app Google non verificata vedrai un avviso al collegamento (massimo 100 utenti); abilita anche la chat YouTube |
-| TikTok | OAuth (app TikTok) | app su developers.tiktok.com con Login Kit e Content Posting API | solo video; il pannello TikTok del composer segue le regole di TikTok (nickname dell'account, privacy da scegliere senza valore predefinito, commenti/Duetti/Stitch spenti finché non li attivi, contenuto commerciale, Music Usage Confirmation); finché TikTok non verifica la tua app la pubblicazione diretta funziona solo su account privati e LiberaCast invia il video come **bozza** nell'app TikTok |
+| TikTok | OAuth (app TikTok) | app su developers.tiktok.com con Login Kit e Content Posting API | solo video; il pannello TikTok del composer segue le regole di TikTok (nickname dell'account, privacy da scegliere senza valore predefinito, commenti/Duetti/Stitch spenti finché non li attivi, contenuto commerciale, Music Usage Confirmation); finché TikTok non verifica la tua app la pubblicazione diretta funziona solo con account privato e visibilità "Solo io"; le automazioni via API inviano allora il video come **bozza** nell'app TikTok |
 | X | OAuth 2.0 | progetto su developer.x.com, "User authentication" OAuth 2.0 come Web App (Confidential) | il piano gratuito dell'API ha limiti mensili di post; 280 caratteri |
 | LinkedIn | OAuth | app su linkedin.com/developers con "Sign In with LinkedIn using OpenID Connect" e "Share on LinkedIn" | per le Pagine aziendali serve anche la Community Management API |
 | Instagram | token | account professionale (Business o Creator), app Meta con `instagram_content_publish`, Instagram User ID e token a lunga durata | Reel e Storie si caricano direttamente; le **immagini** richiedono l'URL pubblico; non accetta post di solo testo |
@@ -539,7 +539,7 @@ Cose che mancano e che vorremmo fare, senza date promesse:
 
 ## Limitazioni note
 
-- **Revisioni delle app**: con le app sviluppatore non verificate TikTok permette la pubblicazione diretta solo su account privati finché non superi la sua revisione (LiberaCast intanto invia bozze), e Google mostra un avviso al collegamento; il piano gratuito dell'API X ha limiti mensili; per le Pagine LinkedIn serve la Community Management API.
+- **Revisioni delle app**: con le app sviluppatore non verificate TikTok permette la pubblicazione diretta solo con account privato e visibilità "Solo io" finché non superi la sua revisione (le automazioni intanto inviano bozze), e Google mostra un avviso al collegamento; il piano gratuito dell'API X ha limiti mensili; per le Pagine LinkedIn serve la Community Management API.
 - **Connettori non ancora collaudati** su account reali: aspettati qualche errore, e segnalalo.
 - **URL pubblico obbligatorio** per le immagini su Instagram e per foto e video su Threads.
 - **Banda e CPU sono tue**: ogni destinazione esce dal tuo server (tre destinazioni a 6 Mbit/s ≈ 18 Mbit/s in upload) e ogni destinazione ricodificata occupa CPU. Per molte destinazioni da una connessione domestica conviene un VPS.
@@ -585,7 +585,7 @@ Segnalazioni, test su account reali, traduzioni e pull request sono benvenuti. L
 **Good to know**
 
 - YouTube, TikTok, X and LinkedIn connect through **your own** developer apps (redirect URI: `PUBLIC_URL/oauth/<provider>/callback`); the other connectors use pasted tokens or credentials. Tokens never leave your server and are stored encrypted (AES-256-GCM).
-- Unverified apps have platform restrictions: until TikTok audits your app, Direct Post works only for private TikTok accounts (LiberaCast then sends the video to the TikTok inbox as a draft), and the free X API tier has monthly limits.
+- Unverified apps have platform restrictions: until TikTok audits your app, Direct Post works only for private TikTok accounts with "Only me" visibility (API automations then send the video to the TikTok inbox as a draft), and the free X API tier has monthly limits.
 - Instagram images and Threads media require a publicly reachable `PUBLIC_URL`.
 - The live engine is covered by `npm run selftest`. Tested on real accounts: OBS → Twitch + YouTube + Steam, Instagram Story, YouTube upload, TikTok draft; the other connectors are not yet tested on real accounts.
 - Every destination uses your own upload bandwidth.

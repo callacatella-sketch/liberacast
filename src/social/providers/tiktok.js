@@ -104,7 +104,8 @@ export default {
   limits: { caption: 2200 },
   customOptions: true, // the composer draws its own TikTok panel (see public/js/pages/compose.js)
   help: 'Crea un\'app su developers.tiktok.com con "Login Kit" e "Content Posting API". Finché TikTok non verifica la tua app, '
-    + 'la pubblicazione diretta funziona solo su account privati: LiberaCast invia allora il video come bozza nell\'app TikTok.',
+    + 'la pubblicazione diretta funziona solo con account privato e visibilità "Solo io"; le automazioni via API inviano '
+    + 'allora il video come bozza nell\'app TikTok.',
   // Defaults follow TikTok's rules: no privacy preselected, every interaction off, commercial content off.
   options: [
     { key: 'mode', label: 'Modalità', type: 'select', default: 'direct',
@@ -154,7 +155,8 @@ export default {
         if (e.body?.error?.code !== 'unaudited_client_can_only_post_to_private_accounts') throw e;
         if (post?.source !== 'api') {
           throw new Error('La tua app TikTok non è ancora approvata da TikTok: finché non lo è, la pubblicazione diretta '
-            + 'funziona solo su account TikTok privati. Scegli "Invia come bozza" e completa la pubblicazione nell\'app TikTok.');
+            + 'funziona solo con un account TikTok privato e la visibilità "Solo io". Scegli "Solo io", oppure "Invia come bozza" '
+            + 'e completa la pubblicazione nell\'app TikTok.');
         }
         init = await draftInit();
         fellBack = true;
