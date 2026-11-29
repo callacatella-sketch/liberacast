@@ -60,9 +60,14 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
   }
 
   // ---------------------------------------------------------------- USB: Media Source Extensions
-  function startMse(mime) {
+  function startMse(mime, from) {
     resetMedia();
-    if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) { setState('error', { message: `Formato non supportato: ${mime}` }); return; }
+    if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) {
+      // This viewer cannot play H.264/MP4 (e.g. a browser without H.264): ask the phone to send WebM instead.
+      if (/mp4/i.test(mime) && from) { send({ type: 'command', phone: from, cmd: { codec: 'webm' } }); setState('connecting'); return; }
+      setState('error', { message: `Formato non supportato: ${mime}` });
+      return;
+    }
     const ms = new MediaSource();
     const url = URL.createObjectURL(ms);
     mse = { ms, sb: null, queue: [], url };
@@ -84,16 +89,21 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
       if (e.name === 'QuotaExceededError') trim(true); else console.warn('LiberaCast Cam:', e);
     }
   }
-  // Stay on the live edge (no growing delay) and drop old data so memory stays flat.
+  // Stay close to the live edge without visible jumps: play slightly faster to catch up, seek only when far behind.
+  // Old data is dropped so memory stays flat during long streams.
   function trim(force = false) {
     const sb = mse?.sb;
-    if (!sb || sb.updating || !video.buffered.length) return;
+    if (!sb || !video.buffered.length) { if (video.playbackRate !== 1) video.playbackRate = 1; return; }
     const end = video.buffered.end(video.buffered.length - 1);
-    if (end - video.currentTime > 0.8) video.currentTime = end - 0.15;
+    const lag = end - video.currentTime;
+    if (lag > 3) { video.currentTime = end - 0.3; video.playbackRate = 1; }
+    else if (lag > 0.9) video.playbackRate = 1.12;
+    else if (lag > 0.45) video.playbackRate = 1.04;
+    else video.playbackRate = 1;
     const start = video.buffered.start(0);
-    if (force || video.currentTime - start > 20) { try { sb.remove(start, Math.max(start, video.currentTime - 5)); } catch { /* ignore */ } }
+    if (!sb.updating && (force || video.currentTime - start > 20)) { try { sb.remove(start, Math.max(start, video.currentTime - 5)); } catch { /* ignore */ } }
   }
-  const timer = setInterval(() => { trim(); if (video.paused && (video.srcObject || video.src)) video.play().catch(() => {}); }, 1000);
+  const timer = setInterval(() => { trim(); if (video.paused && (video.srcObject || video.src)) video.play().catch(() => {}); }, 250);
 
   // ---------------------------------------------------------------- hub connection
   function open() {
@@ -113,7 +123,7 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
       else if (m.type === 'attached') { if (!m.phone) { resetMedia(); setState('waiting'); } else setState('connecting', { phone: m.phone }); }
       else if (m.type === 'phone-left') { resetMedia(); setState('waiting'); }
       else if (m.type === 'signal') onSignal(m.from, m.data).catch((e) => console.warn('LiberaCast Cam:', e));
-      else if (m.type === 'media-start') startMse(m.mime);
+      else if (m.type === 'media-start') startMse(m.mime, m.from);
       else if (m.type === 'error') setState('error', { message: m.message });
     };
     ws.onclose = () => {

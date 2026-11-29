@@ -51,7 +51,7 @@ function updatePill() {
 function updateInfo() {
   const v = stream?.getVideoTracks()[0];
   const st = v?.getSettings() || {};
-  $('#info').textContent = v ? `${st.width}×${st.height} · ${Math.round(st.frameRate || cfg.fps)} fps · ${usb ? 'USB' : 'Wi-Fi'}` : '';
+  $('#info').textContent = v ? `${st.width}×${st.height} · ${fpsReal ?? Math.round(st.frameRate || cfg.fps)} fps · ${usb ? 'USB' : 'Wi-Fi'}${usb && recorder ? ` · ${/mp4/.test(recorder.mimeType) ? 'H.264' : 'WebM'}` : ''}` : '';
   $('#flip').querySelector('span').textContent = cfg.facing === 'user' ? '🤳' : '📷';
   $('#mic').classList.toggle('off', !cfg.mic);
   $('#torch').classList.toggle('on', torchOn);
@@ -60,9 +60,39 @@ function updateInfo() {
 }
 
 // ---------------------------------------------------------------- camera
+// Phones have several lenses per side. Browsers often pick a secondary one for facingMode (on the Galaxy Z Flip 6 the
+// "back" camera was the ultra-wide, without flash): LiberaCast picks the main lens — the lowest "camera N" on Android —
+// unless the user chose another one in "Obiettivo".
+let cameras = []; // [{ deviceId, label, index, facing }]
+async function listCameras() {
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId);
+  cameras = devs.map((d, i) => {
+    const n = d.label.match(/camera\s*(\d+)/i);
+    const facing = /back|rear|environment|posterior|retro/i.test(d.label) ? 'environment' : /front|user|anterior|frontal/i.test(d.label) ? 'user' : null;
+    return { deviceId: d.deviceId, label: d.label, index: n ? Number(n[1]) : 100 + i, facing };
+  });
+}
+const lensesFor = (facing) => cameras.filter((c) => c.facing === facing).sort((a, b) => a.index - b.index);
+function pickDevice() {
+  const list = lensesFor(cfg.facing);
+  const saved = mem.get(`lens.${cfg.facing}`, null);
+  return (list.find((c) => c.deviceId === saved) || list[0])?.deviceId || null;
+}
+function fillLenses() {
+  const list = lensesFor(cfg.facing);
+  const current = stream?.getVideoTracks()[0]?.getSettings().deviceId;
+  $('#lens-row').hidden = list.length < 2;
+  $('#lens').innerHTML = list.map((c, i) => `<option value="${c.deviceId}" ${c.deviceId === current ? 'selected' : ''}>${i === 0 ? 'Principale' : `Alternativo ${i}`} (${c.label.replace(/,.*/, '')})</option>`).join('');
+}
+
+let retargeted = false;
 async function startCamera() {
   const [w, h] = RES[cfg.res] || RES[1080];
-  const video = { facingMode: { ideal: cfg.facing }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: cfg.fps, max: cfg.fps } };
+  if (!cameras.some((c) => c.label)) await listCameras().catch(() => {});
+  const dev = pickDevice();
+  const video = { ...(dev ? { deviceId: { exact: dev } } : { facingMode: { ideal: cfg.facing } }), width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: cfg.fps, max: cfg.fps } };
+  // Android opens one camera at a time: release the current one before opening another.
+  stream?.getVideoTracks().forEach((t) => t.stop());
   const audio = cfg.mic ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true } : false;
   let next;
   try {
@@ -77,11 +107,22 @@ async function startCamera() {
   stream = next;
   const vt = stream.getVideoTracks()[0];
   if (vt) vt.contentHint = 'motion';
+  // First run: labels are only known after the permission; if the browser opened a secondary lens, switch to the main one.
+  if (!dev && !retargeted) {
+    retargeted = true;
+    await listCameras().catch(() => {});
+    const main = pickDevice();
+    if (main && main !== vt?.getSettings().deviceId) { old?.getTracks().forEach((t) => t.stop()); return startCamera(); }
+  }
   $('#pv').srcObject = stream;
   $('#pv').classList.toggle('mirror', cfg.facing === 'user');
   $('#start').hidden = true;
   torchOn = false;
   setupCapabilities();
+  fillLenses();
+  // Some phones report the torch only once the camera is fully running: check again shortly after.
+  setTimeout(setupCapabilities, 1000);
+  setTimeout(setupCapabilities, 3000);
   await streamChanged(old);
   old?.getTracks().forEach((t) => t.stop());
   keepAwake();
@@ -89,6 +130,22 @@ async function startCamera() {
   updatePill();
   sendStatus();
 }
+
+// Frames per second the camera really delivers (low light or a hot phone can drop well below the requested rate).
+let fpsReal = null;
+(function measureFps() {
+  const v = $('#pv');
+  if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
+  let n = 0;
+  let t0 = performance.now();
+  const tick = () => {
+    n++;
+    const dt = performance.now() - t0;
+    if (dt >= 2000) { fpsReal = Math.round((n * 1000) / dt); n = 0; t0 = performance.now(); updateInfo(); }
+    v.requestVideoFrameCallback(tick);
+  };
+  v.requestVideoFrameCallback(tick);
+}());
 
 function setupCapabilities() {
   const vt = stream?.getVideoTracks()[0];
@@ -179,11 +236,14 @@ async function onSignal(from, data) {
 }
 
 // ---------------------------------------------------------------- USB: MediaRecorder over the WebSocket
+// H.264 in MP4 is encoded by the phone's video chip (cool and smooth); VP8/WebM is often software (hot, ~10 fps at 1080p
+// on a Galaxy Z Flip 6). The H.264 level follows the chosen quality.
+let preferWebm = mem.get('webm', false);
 function pickMime(hasAudio) {
-  const list = hasAudio
-    ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=h264,opus', 'video/webm']
-    : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm;codecs=h264', 'video/webm'];
-  return list.find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  const level = cfg.res >= 2160 ? '640033' : cfg.res >= 1080 ? (cfg.fps > 30 ? '64002A' : '640028') : '64001F';
+  const mp4 = hasAudio ? [`video/mp4;codecs=avc1.${level},mp4a.40.2`, 'video/mp4;codecs=avc1.42E01F,mp4a.40.2'] : [`video/mp4;codecs=avc1.${level}`, 'video/mp4;codecs=avc1.42E01F'];
+  const webm = hasAudio ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm'] : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
+  return [...(preferWebm ? [] : mp4), ...webm].find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
 }
 function stopRecorder() {
   if (recorder) { recorder.ondataavailable = null; try { recorder.stop(); } catch { /* ignore */ } }
@@ -196,7 +256,7 @@ function restartRecorder() {
   if (!stream || !viewers.size || ws?.readyState !== 1) return;
   const mime = pickMime(stream.getAudioTracks().length > 0);
   if (!mime) { toast('Questo browser non può inviare video via USB'); return; }
-  const opts = { mimeType: mime, videoBitsPerSecond: (RES[cfg.res] || RES[1080])[2], audioBitsPerSecond: 128000, videoKeyFrameIntervalDuration: 1000 };
+  const opts = { mimeType: mime, videoBitsPerSecond: (RES[cfg.res] || RES[1080])[2], audioBitsPerSecond: 128000, videoKeyFrameIntervalDuration: 500 };
   try { recorder = new MediaRecorder(stream, opts); } catch { recorder = new MediaRecorder(stream, { mimeType: mime }); }
   send({ type: 'media-start', mime });
   recorder.ondataavailable = (e) => {
@@ -205,7 +265,7 @@ function restartRecorder() {
     if (ws.bufferedAmount > 6 * 1024 * 1024) { if (!backlog) { backlog = true; setTimeout(restartRecorder, 1500); } return; }
     if (!backlog) ws.send(e.data);
   };
-  recorder.start(100);
+  recorder.start(40);
 }
 
 async function streamChanged(old) {
@@ -237,6 +297,13 @@ async function applyCommand(cmd) {
   if ('torch' in cmd) await setTorch(cmd.torch);
   if ('zoom' in cmd) await setZoom(cmd.zoom);
   if ('dim' in cmd) $('#dim').hidden = !cmd.dim;
+  // A viewer that cannot play H.264/MP4 asks for WebM instead.
+  if (cmd.codec === 'webm' && !preferWebm) { preferWebm = true; mem.set('webm', true); if (usb) restartRecorder(); }
+  if (cmd.lens) { mem.set(`lens.${cfg.facing}`, cmd.lens); await startCamera().catch((e) => toast(e.message)); }
+  if (Number.isInteger(cmd.lensIndex)) {
+    const c = lensesFor(cfg.facing)[cmd.lensIndex];
+    if (c) { mem.set(`lens.${cfg.facing}`, c.deviceId); await startCamera().catch((e) => toast(e.message)); }
+  }
 }
 
 // ---------------------------------------------------------------- hub connection
@@ -248,7 +315,8 @@ function sendStatus() {
   send({
     type: 'status', name: cfg.name, running: !!stream, hidden: document.visibilityState !== 'visible',
     camera: cfg.facing === 'user' ? 'front' : 'back', width: st.width || null, height: st.height || null,
-    fps: Math.round(st.frameRate || 0) || null, res: cfg.res, mic: cfg.mic && !!stream?.getAudioTracks().length,
+    fps: Math.round(st.frameRate || 0) || null, fpsReal, res: cfg.res, codec: recorder ? (/mp4/.test(recorder.mimeType) ? 'h264' : 'webm') : (usb ? null : 'webrtc'),
+    lens: lensesFor(cfg.facing).findIndex((c) => c.deviceId === st.deviceId), lenses: lensesFor(cfg.facing).length, mic: cfg.mic && !!stream?.getAudioTracks().length,
     torch: torchOn, torchAvailable: !!caps.torch, zoom: st.zoom || null, zoomMin: caps.zoom?.min ?? null, zoomMax: caps.zoom?.max ?? null,
     battery: battery ? Math.round(battery.level * 100) : null, charging: battery ? battery.charging : null, viewers: viewers.size,
   });
@@ -332,6 +400,7 @@ $('#dim').onclick = () => { $('#dim').hidden = true; };
 $('#res').onchange = (e) => applyCommand({ res: Number(e.target.value) });
 $('#fps').onchange = (e) => applyCommand({ fps: Number(e.target.value) });
 $('#zoom').oninput = (e) => setZoom(e.target.value);
+$('#lens').onchange = (e) => applyCommand({ lens: e.target.value });
 $('#name').onchange = (e) => { cfg.name = e.target.value.trim() || defaultName(); mem.set('name', cfg.name); sendStatus(); };
 
 init();

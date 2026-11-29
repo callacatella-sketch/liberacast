@@ -82,6 +82,7 @@ export async function render(el, ctx) {
     const s = p?.status || {};
     const controls = p ? `<div class="row wrap" style="gap:8px">
         <button class="btn sm" data-cmd='{"camera":"toggle"}'>${icon('refresh', 14)} ${s.camera === 'front' ? 'Passa alla posteriore' : 'Passa alla frontale'}</button>
+        ${s.lenses > 1 ? `<select class="sm" data-cmdsel="lensIndex" title="Obiettivo">${Array.from({ length: s.lenses }, (_, i) => `<option value="${i}" ${s.lens === i ? 'selected' : ''}>${i === 0 ? 'Obiettivo principale' : `Obiettivo alternativo ${i}`}</option>`).join('')}</select>` : ''}
         <select class="sm" data-cmdsel="res">${[['720', '720p'], ['1080', '1080p'], ['2160', '4K']].map(([v, l]) => `<option value="${v}" ${String(s.res) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
         <select class="sm" data-cmdsel="fps">${['30', '60'].map((v) => `<option value="${v}" ${String(s.fps >= 50 ? 60 : 30) === v ? 'selected' : ''}>${v} fps</option>`).join('')}</select>
         <button class="btn sm ${s.mic ? 'primary' : ''}" data-cmd='{"mic":${!s.mic}}'>${icon('mic', 14)} Microfono ${s.mic ? 'acceso' : 'spento'}</button>
@@ -96,7 +97,7 @@ export async function render(el, ctx) {
           <video id="preview" autoplay playsinline muted style="width:100%;height:100%;object-fit:contain"></video>
           <div class="overlay-badge" id="pv-badge" style="position:absolute;left:8px;top:8px"></div>
         </div>
-        ${p ? `<div class="small muted">${esc(PHONE_LABEL(p))} · ${s.camera === 'front' ? 'fotocamera frontale' : 'fotocamera posteriore'}${s.width ? ` · ${s.width}×${s.height}` : ''}${s.fps ? ` · ${s.fps} fps` : ''}${s.battery != null ? ` · batteria ${s.battery}%${s.charging ? ' ⚡' : ''}` : ''}${s.hidden ? ' · ⚠️ pagina in secondo piano sul telefono' : ''}${!s.running ? ' · ⚠️ fotocamera non avviata sul telefono' : ''}</div>${controls}`
+        ${p ? `<div class="small muted">${esc(PHONE_LABEL(p))} · ${s.camera === 'front' ? 'fotocamera frontale' : 'fotocamera posteriore'}${s.width ? ` · ${s.width}×${s.height}` : ''}${s.fpsReal ? ` · ${s.fpsReal} fps reali${s.fps && s.fpsReal < s.fps * 0.7 ? ' ⚠️ (poca luce o telefono caldo)' : ''}` : s.fps ? ` · ${s.fps} fps` : ''}${s.codec === 'h264' ? ' · H.264' : s.codec === 'webm' ? ' · WebM' : ''}${s.battery != null ? ` · batteria ${s.battery}%${s.charging ? ' ⚡' : ''}` : ''}${s.hidden ? ' · ⚠️ pagina in secondo piano sul telefono' : ''}${!s.running ? ' · ⚠️ fotocamera non avviata sul telefono' : ''}</div>${controls}`
         : `<div class="empty" style="padding:18px">${icon('phone', 30)}<h3>Nessun telefono collegato</h3><p class="small">Collega il telefono via Wi-Fi o USB: l'anteprima apparirà qui.</p></div>`}
       </div></div>`;
   }
