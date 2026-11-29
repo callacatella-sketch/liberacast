@@ -11,7 +11,7 @@ export async function render(el, ctx) {
   let st = await api('/api/cam');
   let selected = 'any';
   let phones = st.phones || [];
-  const obs = { phone: 'any', fit: 'auto', mirror: false, audio: false, wait: true, bg: '' };
+  const obs = { phone: 'any', fit: 'auto', mirror: false, audio: false, wait: true, bg: '', ai: 'fast' };
   let cam = null;
   let wifiIdx = 0;
 
@@ -26,7 +26,8 @@ export async function render(el, ctx) {
     const q = new URLSearchParams({ token: st.viewerToken });
     if (obs.phone !== 'any') q.set('phone', obs.phone);
     if (obs.fit === 'cover') q.set('fit', 'cover');
-    if (obs.fit === 'auto') q.set('frame', 'auto'); else if (obs.bg) q.set('frame', 'off');
+    if (obs.fit === 'auto' || obs.fit === 'bust') q.set('frame', obs.fit); else if (obs.bg) q.set('frame', 'off');
+    if (obs.bg && obs.ai === 'best') q.set('ai', 'best');
     if (obs.mirror) q.set('mirror', '1');
     if (obs.audio) q.set('audio', '1');
     if (!obs.wait) q.set('wait', '0');
@@ -116,9 +117,10 @@ export async function render(el, ctx) {
     return `<div class="card"><div class="card-head"><h2>${icon('monitor', 18)} Usala in OBS</h2></div><div class="stack">
       <div class="grid g2">
         <label class="field">Telefono<select id="o-phone"><option value="any">Il primo collegato</option>${phones.map((x) => `<option value="${esc(x.id)}" ${obs.phone === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
-        <label class="field">Inquadratura<select id="o-fit"><option value="auto" ${obs.fit === 'auto' ? 'selected' : ''}>Segui la persona (zoom automatico)</option><option value="contain" ${obs.fit === 'contain' ? 'selected' : ''}>Intera (con bordi se serve)</option><option value="cover" ${obs.fit === 'cover' ? 'selected' : ''}>Riempi (taglia i bordi)</option></select></label>
+        <label class="field">Inquadratura<select id="o-fit"><option value="auto" ${obs.fit === 'auto' ? 'selected' : ''}>Segui la persona (zoom automatico)</option><option value="bust" ${obs.fit === 'bust' ? 'selected' : ''}>Mezzo busto (zoom automatico)</option><option value="contain" ${obs.fit === 'contain' ? 'selected' : ''}>Intera (con bordi se serve)</option><option value="cover" ${obs.fit === 'cover' ? 'selected' : ''}>Riempi (taglia i bordi)</option></select></label>
       </div>
       <label class="field">Sfondo <span class="hint">«Rimosso» lascia solo te, su sfondo trasparente: un green screen senza green screen. Funziona con qualsiasi scheda video, anche senza RTX.</span><select id="o-bg"><option value="" ${!obs.bg ? 'selected' : ''}>Originale</option><option value="remove" ${obs.bg === 'remove' ? 'selected' : ''}>Rimosso (green screen virtuale)</option><option value="blur" ${obs.bg === 'blur' ? 'selected' : ''}>Sfocato</option></select></label>
+      <label class="field">Qualità del ritaglio <span class="hint">«Massima» usa Robust Video Matting sulla scheda video (WebGPU): bordi e capelli puliti, niente tremolio. Parte con la «Veloce» e passa alla «Massima» solo se la scheda video regge; dentro OBS oggi WebGPU non c'è, quindi resta la «Veloce».</span><select id="o-ai"><option value="fast" ${obs.ai !== 'best' ? 'selected' : ''}>Veloce (MediaPipe)</option><option value="best" ${obs.ai === 'best' ? 'selected' : ''}>Massima (Robust Video Matting, WebGPU)</option></select></label>
       <div class="row wrap" style="gap:14px">
         <label class="check"><input type="checkbox" id="o-mirror" ${obs.mirror ? 'checked' : ''}> Specchia</label>
         <label class="check"><input type="checkbox" id="o-audio" ${obs.audio ? 'checked' : ''}> Usa il microfono del telefono</label>
@@ -232,8 +234,9 @@ export async function render(el, ctx) {
     if (t.id === 'sel-phone') { selected = t.value; cam?.watch(selected); redrawPhones(); }
     if (t.id === 'wifi-ip') { wifiIdx = Number(t.value); draw(); }
     if (t.dataset.cmdsel) { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { [t.dataset.cmdsel]: Number(t.value) }); }
-    if (['o-phone', 'o-fit', 'o-mirror', 'o-audio', 'o-wait', 'o-bg'].includes(t.id)) {
+    if (['o-phone', 'o-fit', 'o-mirror', 'o-audio', 'o-wait', 'o-bg', 'o-ai'].includes(t.id)) {
       obs.bg = el.querySelector('#o-bg').value;
+      obs.ai = el.querySelector('#o-ai').value;
       obs.phone = el.querySelector('#o-phone').value; obs.fit = el.querySelector('#o-fit').value;
       obs.mirror = el.querySelector('#o-mirror').checked; obs.audio = el.querySelector('#o-audio').checked; obs.wait = el.querySelector('#o-wait').checked;
       el.querySelector('#obs-url').value = obsUrl();

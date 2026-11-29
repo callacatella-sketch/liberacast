@@ -1,7 +1,8 @@
 // LiberaCast Cam — background removal, virtual background and auto-framing: a "green screen without a green screen",
-// free, on any GPU. Everything after the AI runs on the graphics card (WebGL2), so frames never travel back to the CPU:
-//  1. Person segmentation: Google's MediaPipe Selfie Segmenter (Apache-2.0) on a small copy of the frame (256 px on its
-//     longest side, the model's own resolution).
+// free, on any GPU. Everything after the AI runs on the graphics card (WebGL2):
+//  1. The AI. "Maximum quality" (default): Robust Video Matting on WebGPU (rvm.js) — a real alpha matte, recurrent so it
+//     is stable from frame to frame. Fallback when WebGPU is missing, or engine 'fast': Google's MediaPipe Selfie
+//     Segmenter (Apache-2.0) on a small copy of the frame (256 px on its longest side, the model's own resolution).
 //  2. Temporal smoothing with motion awareness: where the mask barely changes it is averaged over several frames (no
 //     flicker around a still person); where it changes a lot (you moved) it follows immediately (no ghosting).
 //  3. Edge refinement: a joint bilateral filter upsamples the small mask using the full-resolution picture as a guide, so
@@ -13,7 +14,15 @@
 import { FilesetResolver, ImageSegmenter } from '/vendor/mediapipe/vision_bundle.mjs';
 
 const MODEL = '/vendor/mediapipe/selfie_segmenter.tflite';
-const WORK = 256; // longest side of the segmentation image, in pixels
+const WORK = 256; // longest side of the MediaPipe segmentation image, in pixels
+const RVM_LONG = 640; // longest side of the picture given to Robust Video Matting (multiple of 32)
+const RVM_RATIO = 0.5; // RVM's internal downsampling: its core network sees 320 px, its refiner works at 640
+const RVM_MAX_MS = 100; // slower than this per frame after warm-up: keep the fast engine
+// RVM input size for a video: multiples of 32 (so its pooled sides stay even), longest side RVM_LONG.
+function rvmSize(vw, vh) {
+  const r32 = (x) => Math.max(32, Math.round(x / 32) * 32);
+  return vw >= vh ? [RVM_LONG, r32((RVM_LONG * vh) / vw)] : [r32((RVM_LONG * vw) / vh), RVM_LONG];
+}
 const MODES = { remove: 0, blur: 1, image: 2, none: 3 };
 
 const segmenters = new Map();
@@ -51,7 +60,7 @@ void main() { o = texture(uVideo, gl_FragCoord.xy / uSize); }`;
 // Motion-aware temporal smoothing of the raw mask (mask resolution).
 const FS_TEMPORAL = `#version 300 es
 precision highp float;
-uniform highp sampler2D uRaw; uniform sampler2D uPrev; uniform float uFirst; uniform float uFlip;
+uniform highp sampler2D uRaw; uniform sampler2D uPrev; uniform float uFirst; uniform float uFlip; uniform float uKmin;
 out vec4 o;
 void main() {
   ivec2 c = ivec2(gl_FragCoord.xy);
@@ -59,8 +68,26 @@ void main() {
   ivec2 rc = uFlip > 0.5 ? ivec2(c.x, rs.y - 1 - c.y) : c;
   float raw = clamp(texelFetch(uRaw, rc, 0).r, 0.0, 1.0);
   float prev = texelFetch(uPrev, c, 0).r;
-  float k = uFirst > 0.5 ? 1.0 : mix(0.2, 1.0, smoothstep(0.1, 0.5, abs(raw - prev)));
+  float k = uFirst > 0.5 ? 1.0 : mix(uKmin, 1.0, smoothstep(0.1, 0.5, abs(raw - prev)));
   o = vec4(mix(prev, raw, k), 0.0, 0.0, 1.0);
+}`;
+
+// Picture for Robust Video Matting: planar R, G, B planes (one after the other) of uIn pixels, packed 4 values per texel
+// so that one readPixels gives the model's input layout directly.
+const FS_PACK = `#version 300 es
+precision highp float;
+uniform sampler2D uVideo; uniform vec2 uIn; uniform float uLod;
+out vec4 o;
+void main() {
+  ivec2 c = ivec2(gl_FragCoord.xy);
+  int h = int(uIn.y);
+  int plane = c.y / h; int row = c.y - plane * h;
+  vec4 r;
+  for (int k = 0; k < 4; k++) {
+    vec3 col = textureLod(uVideo, (vec2(float(c.x * 4 + k), float(row)) + 0.5) / uIn, uLod).rgb;
+    r[k] = plane == 0 ? col.r : plane == 1 ? col.g : col.b;
+  }
+  o = r;
 }`;
 
 // Final picture (output canvas resolution).
@@ -68,7 +95,7 @@ const FS_COMPOSE = `#version 300 es
 precision highp float;
 uniform sampler2D uVideo; uniform sampler2D uMask; uniform sampler2D uGuide; uniform sampler2D uBg;
 uniform vec2 uCanvas; uniform vec3 uXf; uniform vec2 uVideoSize; uniform vec2 uMaskSize;
-uniform int uMode; uniform vec4 uBgXf; uniform vec2 uEdge; uniform float uWrap; uniform float uTint;
+uniform int uMode; uniform vec4 uBgXf; uniform vec2 uEdge; uniform float uWrap; uniform float uTint; uniform float uBottomFade;
 out vec4 o;
 vec3 background(vec2 p, vec2 uv) {
   if (uMode == 2) return texture(uBg, p / uCanvas * uBgXf.xy + uBgXf.zw).rgb;
@@ -108,6 +135,8 @@ void main() {
   // The camera's own frame edges (sides and top) fade out instead of cutting the person with a straight line.
   vec2 e = smoothstep(vec2(0.0), vec2(0.1), uv) * smoothstep(vec2(0.0), vec2(0.1), 1.0 - uv);
   a *= e.x * (uv.y < 0.5 ? e.y : 1.0);
+  // Bust framing: the body fades out at the bottom of the box instead of a straight cut.
+  if (uBottomFade > 0.0) a *= smoothstep(0.0, uBottomFade, 1.0 - p.y / uCanvas.y);
   if (uMode == 0) { o = vec4(col * a, a); return; }
   if (uMode == 2) { // a touch of the room's light colour on the person, so they sit in the picture
     vec3 amb = textureLod(uBg, vec2(0.5), 12.0).rgb;
@@ -140,9 +169,10 @@ function compile(gl, vs, fs) {
 // Draws `video` into `canvas` (sized by the caller). mode: 'remove' | 'blur' | 'image' | 'none'. background: an image
 // (HTMLImageElement / ImageBitmap) for 'image'. delegate: 'GPU' (default, CPU fallback) or 'CPU'.
 export function startBackgroundRemoval({
-  video, canvas, mode = 'remove', background = null, fit = 'contain', autoFrame = true, fps = 30, delegate = 'GPU',
-  edge = [0.42, 0.72], wrap = 0.35, tint = 0.12, onReady = () => {}, onError = () => {},
+  video, canvas, mode = 'remove', background = null, fit = 'contain', autoFrame = true, fps = 30, delegate = 'GPU', engine = 'fast',
+  edge = null, wrap = 0.35, tint = 0.12, onReady = () => {}, onError = () => {},
 }) {
+  // autoFrame: false | true (whole person) | 'bust' (head to mid-chest)
   const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false });
   if (!gl) { onError(new Error('WebGL2 non disponibile: attiva l\'accelerazione hardware del browser')); return { stats: {}, setMode() {}, setBackground() {}, stop() {} }; }
   gl.getExtension('OES_texture_float_linear');
@@ -153,6 +183,7 @@ export function startBackgroundRemoval({
   const progGuide = compile(gl, VS, FS_GUIDE);
   const progTemporal = compile(gl, VS, FS_TEMPORAL);
   const progCompose = compile(gl, VS, FS_COMPOSE);
+  const progPack = compile(gl, VS, FS_PACK);
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
   const vbo = gl.createBuffer();
@@ -174,6 +205,7 @@ export function startBackgroundRemoval({
   const videoTex = tex(gl.LINEAR, true);
   const bgTex = tex(gl.LINEAR, true);
   const rawTex = tex(gl.NEAREST); // CPU-delegate masks are uploaded here
+  const rvmTex = tex(gl.NEAREST); // RVM alpha mattes (float32) are uploaded here
   const target = (w, h) => {
     const t = tex(gl.LINEAR);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -183,6 +215,9 @@ export function startBackgroundRemoval({
     return { t, fb, w, h };
   };
   let guide = null; let masks = null; // masks: [current, previous] ping-pong
+  let pack = null; let packBytes = null; let srcF = null; // RVM input
+  let rvm = null; let rvmMod = null; let rvmBusy = false; let rvmErrors = 0;
+  let sizeKey = '';
   let bgSize = null;
   let maskReady = false;
   let firstMask = true;
@@ -195,13 +230,48 @@ export function startBackgroundRemoval({
   let segTs = 0;
   let frameNo = 0;
   let view = null; // eased crop { cx, bottom, h } in normalized video coordinates
-  const stats = { delegate: null, fps: 0, ms: 0, segMs: 0, coverage: 0, gpu: true, flip: null };
+  const stats = { engine: null, delegate: null, fps: 0, ms: 0, segMs: 0, aiFps: 0, coverage: 0, gpu: true, flip: null, engineError: null };
+  let aiN = 0; let aiT0 = performance.now();
   let n = 0;
   let t0 = performance.now();
   let vw = 0; let vh = 0;
   let flipRaw = null; // row order of MediaPipe's GPU mask texture, checked once against its CPU copy
 
-  getSegmenter(delegate, canvas).then((s) => { seg = s.seg; stats.delegate = s.delegate; onReady(stats); }).catch((e) => onError(e));
+  // Engines. MediaPipe starts at once (ready in about a second). Robust Video Matting loads meanwhile (model download the
+  // first time, GPU shaders) and takes over only after a warm-up proves it fast enough on this graphics card; otherwise —
+  // no WebGPU, a software or slow GPU — the fast engine simply stays.
+  let fastStarted = false;
+  const startFast = () => {
+    if (fastStarted) return;
+    fastStarted = true;
+    getSegmenter(delegate, canvas)
+      .then((x) => { seg = x.seg; if (!rvm) { stats.delegate = x.delegate; stats.engine = 'mediapipe'; } onReady(stats); })
+      .catch((e) => onError(e));
+  };
+  startFast();
+  if (engine !== 'fast') {
+    stats.engineState = 'loading';
+    import('./rvm.js')
+      .then(async (m) => {
+        rvmMod = m;
+        const cand = await m.createMatting();
+        // Warm-up at the size it will really use (portrait or landscape, from the video once it plays).
+        while (!stopped && !video.videoWidth) await new Promise((r) => setTimeout(r, 200));
+        const [w, h] = rvmSize(video.videoWidth, video.videoHeight);
+        const grey = new Float32Array(w * h * 3).fill(0.5);
+        // The first runs compile GPU shaders: judge the speed on the best of the following ones.
+        let ms = Infinity;
+        for (let i = 0; i < 7; i++) { const t = performance.now(); await cand.run(grey, w, h, RVM_RATIO); if (i >= 3) ms = Math.min(ms, performance.now() - t); }
+        stats.rvmWarmMs = Math.round(ms);
+        if (ms > RVM_MAX_MS) throw new Error(`troppo lento su questa scheda video (${Math.round(ms)} ms)`);
+        cand.reset();
+        if (stopped) { cand.release(); return; }
+        rvm = cand;
+        stats.engine = 'rvm'; stats.delegate = 'WebGPU'; stats.engineState = 'ready';
+      })
+      .catch((e) => { stats.engineError = String(e?.message || e); stats.engineState = 'unavailable'; });
+  }
+  const edges = () => edge || (stats.engine === 'rvm' ? [0.06, 0.94] : [0.42, 0.72]);
 
   function setBackground(img) {
     background = img || null;
@@ -227,14 +297,24 @@ export function startBackgroundRemoval({
     }
     stats.coverage = count / (w * h);
     if (count < w * h * 0.004) return null;
-    return { x0: minX / w, x1: (maxX + 1) / w, y0: minY / h, y1: (maxY + 1) / h };
+    // Head: the top quarter of the person, for bust framing (arms and hands do not pull the frame sideways).
+    let hx0 = w; let hx1 = -1;
+    const headEnd = minY + Math.max(1, Math.round((maxY - minY) * 0.25));
+    for (let y = minY; y <= headEnd; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) if (px[(row + x) * 4] > 128) { if (x < hx0) hx0 = x; if (x > hx1) hx1 = x; }
+    }
+    return { x0: minX / w, x1: (maxX + 1) / w, y0: minY / h, y1: (maxY + 1) / h, hx0: hx0 / w, hx1: (hx1 + 1) / w };
   }
 
   // Crop so the person fills the output height (with headroom), centered on them, standing on the bottom edge.
   function updateView(box) {
-    const want = box
-      ? { cx: (box.x0 + box.x1) / 2, bottom: box.y1, h: Math.min(1, (box.y1 - box.y0) * 1.12 + 0.03) }
-      : { cx: 0.5, bottom: 1, h: 1 };
+    let want = { cx: 0.5, bottom: 1, h: 1 };
+    if (box && autoFrame === 'bust') {
+      // Head to mid-chest: about 60% of the visible person, starting just above the head.
+      const crop = Math.min(1, (box.y1 - box.y0) * 0.6 + 0.05);
+      want = { cx: (box.hx0 + box.hx1) / 2, bottom: Math.min(1, box.y0 - 0.04 + crop), h: crop };
+    } else if (box) want = { cx: (box.x0 + box.x1) / 2, bottom: box.y1, h: Math.min(1, (box.y1 - box.y0) * 1.12 + 0.03) };
     if (!view) { view = { ...want }; return; }
     const k = box ? 0.15 : 0.04; // drift back slowly when nobody is there
     if (Math.abs(want.cx - view.cx) > 0.01) view.cx += (want.cx - view.cx) * k;
@@ -293,7 +373,7 @@ export function startBackgroundRemoval({
     gl.disable(gl.BLEND); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.DEPTH_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.CULL_FACE);
     gl.colorMask(true, true, true, true);
   }
-  function temporalPass(rawTexture, out, prev, first, flip) {
+  function temporalPass(rawTexture, out, prev, first, flip, kmin = 0.2) {
     gl.bindVertexArray(vao);
     resetState();
     gl.useProgram(progTemporal.prog);
@@ -301,6 +381,7 @@ export function startBackgroundRemoval({
     bindTex(1, prev.t, progTemporal.u.uPrev);
     gl.uniform1f(progTemporal.u.uFirst, first ? 1 : 0);
     gl.uniform1f(progTemporal.u.uFlip, flip ? 1 : 0);
+    gl.uniform1f(progTemporal.u.uKmin, kmin);
     draw(out.fb, out.w, out.h);
     gl.bindVertexArray(null);
   }
@@ -356,6 +437,50 @@ export function startBackgroundRemoval({
     stats.segMs = Math.round((stats.segMs * 9 + (performance.now() - ts)) / 10);
   }
 
+  // Robust Video Matting: the picture is packed on the GPU at the model's size, read back (small), converted to float16
+  // and run asynchronously; frames keep being drawn with the latest matte meanwhile, so the video never waits for it.
+  function segmentRvm() {
+    if (rvmBusy) return;
+    const { w, h } = masks[0];
+    gl.bindVertexArray(vao);
+    resetState();
+    gl.useProgram(progPack.prog);
+    bindTex(0, videoTex, progPack.u.uVideo);
+    gl.uniform2f(progPack.u.uIn, w, h);
+    gl.uniform1f(progPack.u.uLod, Math.max(0, Math.log2(vh / h) - 0.5));
+    draw(pack.fb, pack.w, pack.h);
+    gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pack.fb);
+    gl.readPixels(0, 0, pack.w, pack.h, gl.RGBA, gl.UNSIGNED_BYTE, packBytes);
+    const lut = rvmMod.U8_TO_F32;
+    for (let i = 0; i < packBytes.length; i++) srcF[i] = lut[packBytes[i]];
+    rvmBusy = true;
+    const ts = performance.now();
+    rvm.run(srcF, w, h, RVM_RATIO).then((pha) => {
+      rvmBusy = false;
+      rvmErrors = 0;
+      if (stopped || !masks || masks[0].w !== w || masks[0].h !== h) return;
+      gl.bindTexture(gl.TEXTURE_2D, rvmTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, w, h, 0, gl.RED, gl.FLOAT, pha);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      masks.reverse();
+      temporalPass(rvmTex, masks[0], masks[1], firstMask, false, 0.6);
+      firstMask = false;
+      maskReady = true;
+      stats.segMs = Math.round((stats.segMs * 9 + (performance.now() - ts)) / 10);
+      aiN++;
+      const now = performance.now();
+      if (now - aiT0 >= 2000) { stats.aiFps = Math.round((aiN * 1000) / (now - aiT0)); aiN = 0; aiT0 = now; }
+    }, (e) => {
+      rvmBusy = false;
+      onError(e);
+      // A GPU that keeps failing: back to the fast engine for good.
+      if (++rvmErrors >= 3) { stats.engineError = String(e?.message || e); rvm?.release(); rvm = null; sizeKey = ''; stats.engine = 'mediapipe'; }
+    });
+  }
+
   // One pass per new video frame (requestVideoFrameCallback, any frame rate up to 60). If the browser stops reporting
   // frames (some do for a hidden source video, or during a stall), animation frames take over at the camera's usual rate
   // until it reports frames again.
@@ -375,16 +500,28 @@ export function startBackgroundRemoval({
   }
 
   function frame(newFrame) {
-    if (stopped || gl.isContextLost() || !seg || !video.videoWidth || video.readyState < 2) return;
+    if (stopped || gl.isContextLost() || !(rvm || seg) || !video.videoWidth || video.readyState < 2) return;
     const now = performance.now();
     if (!newFrame && now - lastTs < 1000 / fps - 2) return; // fallback: pace to the camera's usual frame rate
     lastTs = now;
     const t = performance.now();
     try {
-      if (video.videoWidth !== vw || video.videoHeight !== vh || !masks) {
+      const key = `${video.videoWidth}x${video.videoHeight}:${rvm ? 'rvm' : 'mp'}`;
+      if (key !== sizeKey || !masks) {
+        sizeKey = key;
         vw = video.videoWidth; vh = video.videoHeight;
-        const ww = vw >= vh ? WORK : Math.max(16, Math.round((WORK * vw) / vh));
-        const wh = vw >= vh ? Math.max(16, Math.round((WORK * vh) / vw)) : WORK;
+        let ww; let wh;
+        if (rvm) {
+          [ww, wh] = rvmSize(vw, vh);
+          if (pack) { gl.deleteFramebuffer(pack.fb); gl.deleteTexture(pack.t); }
+          pack = target(ww / 4, wh * 3);
+          packBytes = new Uint8Array(ww * wh * 3);
+          srcF = new Float32Array(ww * wh * 3);
+          rvm.reset();
+        } else {
+          ww = vw >= vh ? WORK : Math.max(16, Math.round((WORK * vw) / vh));
+          wh = vw >= vh ? Math.max(16, Math.round((WORK * vh) / vw)) : WORK;
+        }
         work.width = ww; work.height = wh;
         for (const m of masks || []) { gl.deleteFramebuffer(m.fb); gl.deleteTexture(m.t); }
         if (guide) { gl.deleteFramebuffer(guide.fb); gl.deleteTexture(guide.t); }
@@ -405,8 +542,10 @@ export function startBackgroundRemoval({
       // 2. Mask. The AI is the costly part: with the original background it only frames, so it runs less often; when the
       // GPU is busy (a game running) the mask is refreshed every other frame.
       frameNo++;
-      const segEvery = mode === 'none' ? 4 : stats.segMs > 9 ? 2 : 1;
-      if (!maskReady || frameNo % segEvery === 0) segment(now);
+      if (rvm) { if (mode !== 'none' || frameNo % 4 === 0) segmentRvm(); } else {
+        const segEvery = mode === 'none' ? 4 : stats.segMs > 9 ? 2 : 1;
+        if (!maskReady || frameNo % segEvery === 0) segment(now);
+      }
       if (!maskReady) return;
       if (autoFrame || frameNo % 15 === 0) requestReadback();
 
@@ -432,7 +571,9 @@ export function startBackgroundRemoval({
       gl.uniform2f(u.uVideoSize, vw, vh);
       gl.uniform2f(u.uMaskSize, masks[0].w, masks[0].h);
       gl.uniform1i(u.uMode, m === 2 && !useImage ? 1 : m); // picture not loaded yet: blurred room meanwhile
-      gl.uniform2f(u.uEdge, edge[0], edge[1]);
+      const [e0, e1] = edges();
+      gl.uniform2f(u.uEdge, e0, e1);
+      gl.uniform1f(u.uBottomFade, autoFrame === 'bust' && mode !== 'none' ? 0.08 : 0);
       gl.uniform1f(u.uWrap, wrap);
       gl.uniform1f(u.uTint, tint);
       if (useImage) { // cover-fit the picture into the canvas
@@ -458,6 +599,7 @@ export function startBackgroundRemoval({
     setBackground,
     stop() {
       stopped = true;
+      rvm?.release();
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);

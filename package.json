@@ -24,6 +24,7 @@
     "@mediapipe/tasks-vision": "^1.2.3",
     "busboy": "^1.6.0",
     "node-media-server": "^2.7.4",
+    "onnxruntime-web": "1.22.0",
     "ws": "^8.23.1"
   },
   "engines": {

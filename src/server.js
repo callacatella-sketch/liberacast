@@ -13,6 +13,7 @@ import { vodTick } from './media/vod.js';
 import { postsTick, recoverPosts } from './social/index.js';
 import './chat.js';
 import { phonePage, startCam, upgradePhone, upgradeViewer } from './cam/index.js';
+import { ensureRvm } from './cam/models.js';
 
 function authenticate(req) {
   if (verifySession(parseCookies(req).lc_session)) return { type: 'session' };
@@ -56,6 +57,16 @@ const server = http.createServer(async (req, res) => {
     // MediaPipe (Apache-2.0), used by the phone camera background removal: served from node_modules, works offline.
     const mp = url.pathname.match(/^\/vendor\/mediapipe\/(vision_bundle\.mjs|wasm\/vision_wasm(?:_module)?_internal\.(?:js|wasm))$/);
     if (mp) return sendFile(req, res, path.join(config.root, 'node_modules', '@mediapipe', 'tasks-vision', mp[1]));
+    // ONNX Runtime Web (MIT) runs the Robust Video Matting model on the GPU (WebGPU) for the best background removal;
+    // the model itself is downloaded once into data/models (see cam/models.js).
+    const ort = url.pathname.match(/^\/vendor\/ort\/(ort\.webgpu\.bundle\.min\.mjs|ort-wasm-simd-threaded\.jsep\.(?:mjs|wasm))$/);
+    if (ort) return sendFile(req, res, path.join(config.root, 'node_modules', 'onnxruntime-web', 'dist', ort[1]));
+    if (url.pathname === '/vendor/rvm/rvm.onnx') {
+      try { return sendFile(req, res, await ensureRvm()); } catch (e) {
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`Modello non disponibile: ${e.message}`);
+      }
+    }
     return serveStatic(req, res, config.publicDir, url.pathname);
   } catch (e) {
     if (res.headersSent) return res.end();

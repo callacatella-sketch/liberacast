@@ -5,12 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LiberaCast Cam</title>
 <!-- OBS browser source:
-     http://localhost:8080/cam/view.html?token=…[&phone=any|<id>][&fit=cover|contain][&mirror=1][&audio=1][&wait=0][&bg=remove|blur|image][&bgimg=<url>][&frame=auto|off][&seg=gpu|cpu]
+     http://localhost:8080/cam/view.html?token=…[&phone=any|<id>][&fit=cover|contain][&mirror=1][&audio=1][&wait=0][&bg=remove|blur|image][&bgimg=<url>][&frame=auto|bust|off][&ai=best|fast][&seg=gpu|cpu]
      Width/height in OBS: the size of the box it fills (e.g. 1920×1080, 1080×1920, or 720×900 for a person-sized box).
      "Control audio via OBS" to use the phone mic.
      bg=remove: the person on a transparent background (green screen without a green screen); bg=blur: blurred background;
      bg=image&bgimg=<address of an image>: a picture behind the person.
-     frame=auto (default with bg): zooms on the person so they fill the box, standing on its bottom edge; frame=off: whole image.
+     frame=auto (default with bg): zooms on the person so they fill the box, standing on its bottom edge; frame=bust: head to
+     mid-chest; frame=off: whole image. ai=best: Robust Video Matting on WebGPU (finest edges, no flicker) once it proves fast
+     enough on this GPU; until then, and where WebGPU is missing, the fast engine (MediaPipe, default) is used.
      frame=auto also works without bg (original background, framing only). seg=cpu: segmentation on the CPU (default gpu, with CPU fallback). -->
 <style>
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
@@ -38,7 +40,7 @@
   const wait = document.getElementById('wait');
   const fit = q.get('fit') === 'cover' ? 'cover' : 'contain';
   const bg = ['remove', 'blur', 'image'].includes(q.get('bg')) ? q.get('bg') : null;
-  const frame = q.get('frame') ? q.get('frame') === 'auto' : !!bg;
+  const frame = q.get('frame') === 'bust' ? 'bust' : q.get('frame') ? q.get('frame') === 'auto' : !!bg;
   const processed = bg || frame;
   video.classList.toggle('cover', fit === 'cover');
   const mirrorEl = processed ? canvas : video;
@@ -55,7 +57,7 @@
     addEventListener('resize', size);
     const { startBackgroundRemoval } = await import('./bgremove.js');
     const remover = startBackgroundRemoval({
-      video, canvas, mode: bg || 'none', fit, autoFrame: frame, delegate: q.get('seg') === 'cpu' ? 'CPU' : 'GPU',
+      video, canvas, mode: bg || 'none', fit, autoFrame: frame, delegate: q.get('seg') === 'cpu' ? 'CPU' : 'GPU', engine: q.get('ai') === 'best' ? 'best' : 'fast',
       onError: (e) => { console.error('LiberaCast Cam:', e); window.liberacastReport?.({ error: String(e?.message || e) }); },
     });
     window.liberacastBg = remover; // for diagnostics
@@ -69,7 +71,7 @@
     if (q.get('stats') === '1') {
       const st = document.getElementById('stats');
       st.style.display = 'block';
-      setInterval(() => { const s = remover.stats; st.textContent = `${s.delegate || '…'} · ${s.fps} fps · ${s.ms} ms · persona ${Math.round(s.coverage * 100)}% · ${canvas.width}×${canvas.height}`; }, 1000);
+      setInterval(() => { const s = remover.stats; st.textContent = `${s.engine || '…'} ${s.delegate || ''} · ${s.fps} fps (IA ${s.aiFps || s.fps}) · ${s.ms} ms · persona ${Math.round(s.coverage * 100)}% · ${canvas.width}×${canvas.height}`; }, 1000);
     }
   }
 
