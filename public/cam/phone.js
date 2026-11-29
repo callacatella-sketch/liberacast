@@ -19,7 +19,7 @@ const defaultName = () => (/iPhone/.test(navigator.userAgent) ? 'iPhone' : /Andr
 
 const cfg = {
   facing: mem.get('facing', 'environment'), res: Number(mem.get('res', 1080)), fps: Number(mem.get('fps', 30)),
-  mic: mem.get('mic', true), name: mem.get('name', defaultName()),
+  mic: mem.get('mic', true), name: mem.get('name', defaultName()), orient: mem.get('orient', 'auto'),
 };
 let code = (location.pathname.match(/^\/c\/([\w-]+)/) || [])[1] || mem.get('code', '');
 let stream = null;
@@ -151,6 +151,11 @@ function setupCapabilities() {
   const vt = stream?.getVideoTracks()[0];
   const caps = vt?.getCapabilities?.() || {};
   $('#torch').disabled = !caps.torch;
+  // Offer 60 fps only when the camera allows it (many phones give web pages 30 fps at most).
+  const fpsMax = caps.frameRate?.max || 30;
+  const opt60 = $('#fps').querySelector('option[value="60"]');
+  if (opt60) { opt60.disabled = fpsMax < 50; opt60.textContent = fpsMax < 50 ? '60 fps (non disponibile su questo telefono)' : '60 fps'; }
+  if (fpsMax < 50 && cfg.fps > 30) { cfg.fps = 30; mem.set('fps', 30); $('#fps').value = '30'; }
   const z = caps.zoom;
   $('#zoom-row').hidden = !z || z.max <= z.min;
   if (z && z.max > z.min) {
@@ -316,7 +321,8 @@ function sendStatus() {
     type: 'status', name: cfg.name, running: !!stream, hidden: document.visibilityState !== 'visible',
     camera: cfg.facing === 'user' ? 'front' : 'back', width: st.width || null, height: st.height || null,
     fps: Math.round(st.frameRate || 0) || null, fpsReal, res: cfg.res, codec: recorder ? (/mp4/.test(recorder.mimeType) ? 'h264' : 'webm') : (usb ? null : 'webrtc'),
-    lens: lensesFor(cfg.facing).findIndex((c) => c.deviceId === st.deviceId), lenses: lensesFor(cfg.facing).length, mic: cfg.mic && !!stream?.getAudioTracks().length,
+    lens: lensesFor(cfg.facing).findIndex((c) => c.deviceId === st.deviceId), lenses: lensesFor(cfg.facing).length,
+    fpsMax: caps.frameRate?.max || null, orientation: st.width && st.height ? (st.width >= st.height ? 'landscape' : 'portrait') : null, mic: cfg.mic && !!stream?.getAudioTracks().length,
     torch: torchOn, torchAvailable: !!caps.torch, zoom: st.zoom || null, zoomMin: caps.zoom?.min ?? null, zoomMax: caps.zoom?.max ?? null,
     battery: battery ? Math.round(battery.level * 100) : null, charging: battery ? battery.charging : null, viewers: viewers.size,
   });
@@ -356,6 +362,39 @@ function connect() {
   };
 }
 
+// ---------------------------------------------------------------- orientation
+// Phone browsers rotate the camera frames with the screen: a portrait screen gives 1080×1920, a landscape one 1920×1080.
+// "Orizzontale"/"Verticale" lock the screen (fullscreen is required by browsers; it must start from a tap).
+async function applyOrientation(fromTap) {
+  const o = cfg.orient;
+  try {
+    if (o === 'auto') {
+      screen.orientation?.unlock?.();
+      if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (!fromTap) { toast(`Tocca «Orientamento» per bloccare lo schermo in ${o === 'landscape' ? 'orizzontale' : 'verticale'}`, 6000); return; }
+    if (!document.fullscreenElement) await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+    await screen.orientation.lock(o === 'landscape' ? 'landscape' : 'portrait');
+  } catch {
+    toast(o === 'landscape' ? 'Gira il telefono in orizzontale e attiva la rotazione automatica' : 'Tieni il telefono in verticale', 6000);
+  }
+}
+let lastShape = null;
+function onRotate() {
+  clearTimeout(onRotate.t);
+  onRotate.t = setTimeout(async () => {
+    const shape = innerWidth > innerHeight ? 'landscape' : 'portrait';
+    if (shape === lastShape || !stream) { lastShape = shape; return; }
+    lastShape = shape;
+    // Restart the camera so the frames take the new orientation (and USB viewers get a fresh stream header).
+    await startCamera().catch((e) => toast(e.message));
+  }, 700);
+}
+screen.orientation?.addEventListener?.('change', onRotate);
+addEventListener('resize', onRotate);
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && cfg.orient !== 'auto') { screen.orientation?.unlock?.(); } });
+
 // ---------------------------------------------------------------- page setup
 function linkInfo() {
   $('#link-info').textContent = usb ? 'Collegato con il cavo USB: il video viaggia nel cavo, senza Wi-Fi.'
@@ -378,6 +417,9 @@ function init() {
   $('#name').value = cfg.name;
   linkInfo();
   updateInfo();
+  $('#orient').value = cfg.orient;
+  lastShape = innerWidth > innerHeight ? 'landscape' : 'portrait';
+  if (cfg.orient !== 'auto') applyOrientation(false);
   connect();
   navigator.getBattery?.().then((b) => { battery = b; b.addEventListener('levelchange', sendStatus); b.addEventListener('chargingchange', sendStatus); }).catch(() => {});
   // Browsers usually allow the camera without a tap; if not, the start button stays visible.
@@ -401,6 +443,7 @@ $('#res').onchange = (e) => applyCommand({ res: Number(e.target.value) });
 $('#fps').onchange = (e) => applyCommand({ fps: Number(e.target.value) });
 $('#zoom').oninput = (e) => setZoom(e.target.value);
 $('#lens').onchange = (e) => applyCommand({ lens: e.target.value });
+$('#orient').onchange = (e) => { cfg.orient = e.target.value; mem.set('orient', cfg.orient); applyOrientation(true); };
 $('#name').onchange = (e) => { cfg.name = e.target.value.trim() || defaultName(); mem.set('name', cfg.name); sendStatus(); };
 
 init();
