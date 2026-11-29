@@ -19,7 +19,7 @@ const defaultName = () => (/iPhone/.test(navigator.userAgent) ? 'iPhone' : /Andr
 
 const cfg = {
   facing: mem.get('facing', 'environment'), res: Number(mem.get('res', 1080)), fps: Number(mem.get('fps', 30)),
-  mic: mem.get('mic', true), name: mem.get('name', defaultName()), orient: mem.get('orient', 'auto'),
+  mic: mem.get('mic', true), name: mem.get('name', defaultName()), rotate: Number(mem.get('rotate', 0)) || 0,
 };
 let code = (location.pathname.match(/^\/c\/([\w-]+)/) || [])[1] || mem.get('code', '');
 let stream = null;
@@ -48,15 +48,74 @@ function updatePill() {
   if (!stream) return pill('Collegato · avvia la fotocamera', 'warn');
   pill(viewers.size ? `In uso · ${viewers.size} ${viewers.size === 1 ? 'sorgente' : 'sorgenti'}` : 'Collegato · in attesa', viewers.size ? 'ok' : '');
 }
+function outSize() {
+  const st = stream?.getVideoTracks()[0]?.getSettings() || {};
+  return cfg.rotate % 180 ? [st.height, st.width] : [st.width, st.height];
+}
 function updateInfo() {
   const v = stream?.getVideoTracks()[0];
   const st = v?.getSettings() || {};
-  $('#info').textContent = v ? `${st.width}×${st.height} · ${fpsReal ?? Math.round(st.frameRate || cfg.fps)} fps · ${usb ? 'USB' : 'Wi-Fi'}${usb && recorder ? ` · ${/mp4/.test(recorder.mimeType) ? 'H.264' : 'WebM'}` : ''}` : '';
+  const [ow, oh] = outSize();
+  $('#info').textContent = v ? `${ow}×${oh}${cfg.rotate ? ` · ruotata ${cfg.rotate}°` : ''} · ${fpsReal ?? Math.round(st.frameRate || cfg.fps)} fps · ${usb ? 'USB' : 'Wi-Fi'}${usb && recorder ? ` · ${/mp4/.test(recorder.mimeType) ? 'H.264' : 'WebM'}` : ''}` : '';
   $('#flip').querySelector('span').textContent = cfg.facing === 'user' ? '🤳' : '📷';
   $('#mic').classList.toggle('off', !cfg.mic);
   $('#torch').classList.toggle('on', torchOn);
   $('#res').value = String(cfg.res);
   $('#fps').value = String(cfg.fps);
+  $('#rotate').value = String(cfg.rotate);
+}
+
+// ---------------------------------------------------------------- rotation (on the phone, before sending)
+// Phones usually keep the screen rotation locked: a phone lying on its side then still produces portrait frames with the
+// scene turned by 90°, and Samsung Internet ignores the page's orientation lock. So LiberaCast turns the image itself:
+// every camera frame is drawn rotated on a canvas whose stream is what gets sent. Viewers (OBS, dashboard, Studio) get it
+// upright — 1920×1080 from a phone on its side. Torch, zoom and lens keep working on the real camera track.
+let out = null; // { stream, stop() } while cfg.rotate !== 0
+const outStream = () => out?.stream || stream;
+async function buildOutput() {
+  out?.stop();
+  out = null;
+  if (!stream || !cfg.rotate) return;
+  const src = document.createElement('video');
+  Object.assign(src, { muted: true, playsInline: true, autoplay: true });
+  src.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+  document.body.appendChild(src);
+  src.srcObject = new MediaStream(stream.getVideoTracks());
+  await src.play().catch(() => {});
+  if (!src.videoWidth) await new Promise((r) => { src.onloadedmetadata = r; setTimeout(r, 1500); });
+  const c = document.createElement('canvas');
+  const ctx = c.getContext('2d', { alpha: false });
+  const rot = cfg.rotate;
+  let alive = true;
+  const draw = () => {
+    if (!alive) return;
+    const w = src.videoWidth; const h = src.videoHeight;
+    if (w && h) {
+      const W = rot % 180 ? h : w; const H = rot % 180 ? w : h;
+      if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+      ctx.setTransform(1, 0, 0, 1, W / 2, H / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(src, -w / 2, -h / 2, w, h);
+    }
+    if (src.requestVideoFrameCallback) src.requestVideoFrameCallback(draw); else requestAnimationFrame(draw);
+  };
+  draw(); // sizes the canvas before its stream starts, so encoders never see a size change
+  const cs = c.captureStream(cfg.fps);
+  for (const t of stream.getAudioTracks()) cs.addTrack(t);
+  const vt = cs.getVideoTracks()[0];
+  if (vt) vt.contentHint = 'motion';
+  out = { stream: cs, stop() { alive = false; vt?.stop(); src.srcObject = null; src.remove(); } };
+}
+async function setRotation(deg) {
+  cfg.rotate = ((Number(deg) % 360) + 360) % 360;
+  if (![0, 90, 180, 270].includes(cfg.rotate)) cfg.rotate = 0;
+  mem.set('rotate', cfg.rotate);
+  if (!stream) return updateInfo();
+  const old = outStream();
+  await buildOutput();
+  $('#pv').srcObject = outStream();
+  await streamChanged(old);
+  updateInfo(); sendStatus();
 }
 
 // ---------------------------------------------------------------- camera
@@ -114,7 +173,8 @@ async function startCamera() {
     const main = pickDevice();
     if (main && main !== vt?.getSettings().deviceId) { old?.getTracks().forEach((t) => t.stop()); return startCamera(); }
   }
-  $('#pv').srcObject = stream;
+  await buildOutput();
+  $('#pv').srcObject = outStream();
   $('#pv').classList.toggle('mirror', cfg.facing === 'user');
   $('#start').hidden = true;
   torchOn = false;
@@ -203,7 +263,8 @@ async function createPeer(vid) {
   if (!stream) return;
   const pc = new RTCPeerConnection({ iceServers: [] });
   peers.set(vid, pc);
-  for (const t of stream.getTracks()) pc.addTrack(t, stream);
+  const media = outStream();
+  for (const t of media.getTracks()) pc.addTrack(t, media);
   pc.onicecandidate = (e) => { if (e.candidate) send({ type: 'signal', to: vid, data: { candidate: e.candidate } }); };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'connected') tuneBitrate(pc);
@@ -259,10 +320,11 @@ function restartRecorder() {
   stopRecorder();
   backlog = false;
   if (!stream || !viewers.size || ws?.readyState !== 1) return;
-  const mime = pickMime(stream.getAudioTracks().length > 0);
+  const media = outStream();
+  const mime = pickMime(media.getAudioTracks().length > 0);
   if (!mime) { toast('Questo browser non può inviare video via USB'); return; }
   const opts = { mimeType: mime, videoBitsPerSecond: (RES[cfg.res] || RES[1080])[2], audioBitsPerSecond: 128000, videoKeyFrameIntervalDuration: 500 };
-  try { recorder = new MediaRecorder(stream, opts); } catch { recorder = new MediaRecorder(stream, { mimeType: mime }); }
+  try { recorder = new MediaRecorder(media, opts); } catch { recorder = new MediaRecorder(media, { mimeType: mime }); }
   send({ type: 'media-start', mime });
   recorder.ondataavailable = (e) => {
     if (!e.data.size || ws?.readyState !== 1) return;
@@ -281,10 +343,10 @@ async function streamChanged(old) {
   for (const [vid, pc] of peers) {
     const senders = pc.getSenders();
     const kinds = senders.map((s) => s.track?.kind).filter(Boolean).sort().join();
-    const next = stream.getTracks().map((t) => t.kind).sort().join();
+    const next = outStream().getTracks().map((t) => t.kind).sort().join();
     if (kinds !== next || !old) { createPeer(vid); continue; }
     for (const s of senders) {
-      const t = stream.getTracks().find((x) => x.kind === s.track?.kind);
+      const t = outStream().getTracks().find((x) => x.kind === s.track?.kind);
       if (t) await s.replaceTrack(t).catch(() => createPeer(vid));
     }
     tuneBitrate(pc);
@@ -302,6 +364,7 @@ async function applyCommand(cmd) {
   if ('torch' in cmd) await setTorch(cmd.torch);
   if ('zoom' in cmd) await setZoom(cmd.zoom);
   if ('dim' in cmd) $('#dim').hidden = !cmd.dim;
+  if ('rotate' in cmd) await setRotation(cmd.rotate === 'next' ? cfg.rotate + 90 : cmd.rotate);
   // A viewer that cannot play H.264/MP4 asks for WebM instead.
   if (cmd.codec === 'webm' && !preferWebm) { preferWebm = true; mem.set('webm', true); if (usb) restartRecorder(); }
   if (cmd.lens) { mem.set(`lens.${cfg.facing}`, cmd.lens); await startCamera().catch((e) => toast(e.message)); }
@@ -319,10 +382,10 @@ function sendStatus() {
   const caps = vt?.getCapabilities?.() || {};
   send({
     type: 'status', name: cfg.name, running: !!stream, hidden: document.visibilityState !== 'visible',
-    camera: cfg.facing === 'user' ? 'front' : 'back', width: st.width || null, height: st.height || null,
+    camera: cfg.facing === 'user' ? 'front' : 'back', width: outSize()[0] || null, height: outSize()[1] || null, rotate: cfg.rotate,
     fps: Math.round(st.frameRate || 0) || null, fpsReal, res: cfg.res, codec: recorder ? (/mp4/.test(recorder.mimeType) ? 'h264' : 'webm') : (usb ? null : 'webrtc'),
     lens: lensesFor(cfg.facing).findIndex((c) => c.deviceId === st.deviceId), lenses: lensesFor(cfg.facing).length,
-    fpsMax: caps.frameRate?.max || null, orientation: st.width && st.height ? (st.width >= st.height ? 'landscape' : 'portrait') : null, mic: cfg.mic && !!stream?.getAudioTracks().length,
+    fpsMax: caps.frameRate?.max || null, orientation: outSize()[0] && outSize()[1] ? (outSize()[0] >= outSize()[1] ? 'landscape' : 'portrait') : null, mic: cfg.mic && !!stream?.getAudioTracks().length,
     torch: torchOn, torchAvailable: !!caps.torch, zoom: st.zoom || null, zoomMin: caps.zoom?.min ?? null, zoomMax: caps.zoom?.max ?? null,
     battery: battery ? Math.round(battery.level * 100) : null, charging: battery ? battery.charging : null, viewers: viewers.size,
   });
@@ -362,24 +425,8 @@ function connect() {
   };
 }
 
-// ---------------------------------------------------------------- orientation
-// Phone browsers rotate the camera frames with the screen: a portrait screen gives 1080×1920, a landscape one 1920×1080.
-// "Orizzontale"/"Verticale" lock the screen (fullscreen is required by browsers; it must start from a tap).
-async function applyOrientation(fromTap) {
-  const o = cfg.orient;
-  try {
-    if (o === 'auto') {
-      screen.orientation?.unlock?.();
-      if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
-      return;
-    }
-    if (!fromTap) { toast(`Tocca «Orientamento» per bloccare lo schermo in ${o === 'landscape' ? 'orizzontale' : 'verticale'}`, 6000); return; }
-    if (!document.fullscreenElement) await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
-    await screen.orientation.lock(o === 'landscape' ? 'landscape' : 'portrait');
-  } catch {
-    toast(o === 'landscape' ? 'Gira il telefono in orizzontale e attiva la rotazione automatica' : 'Tieni il telefono in verticale', 6000);
-  }
-}
+// ---------------------------------------------------------------- screen rotation
+// With auto-rotate on, turning the phone rotates the screen and the camera frames: restart so the stream changes size cleanly.
 let lastShape = null;
 function onRotate() {
   clearTimeout(onRotate.t);
@@ -393,7 +440,6 @@ function onRotate() {
 }
 screen.orientation?.addEventListener?.('change', onRotate);
 addEventListener('resize', onRotate);
-document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && cfg.orient !== 'auto') { screen.orientation?.unlock?.(); } });
 
 // ---------------------------------------------------------------- page setup
 function linkInfo() {
@@ -417,9 +463,7 @@ function init() {
   $('#name').value = cfg.name;
   linkInfo();
   updateInfo();
-  $('#orient').value = cfg.orient;
   lastShape = innerWidth > innerHeight ? 'landscape' : 'portrait';
-  if (cfg.orient !== 'auto') applyOrientation(false);
   connect();
   navigator.getBattery?.().then((b) => { battery = b; b.addEventListener('levelchange', sendStatus); b.addEventListener('chargingchange', sendStatus); }).catch(() => {});
   // Browsers usually allow the camera without a tap; if not, the start button stays visible.
@@ -443,7 +487,8 @@ $('#res').onchange = (e) => applyCommand({ res: Number(e.target.value) });
 $('#fps').onchange = (e) => applyCommand({ fps: Number(e.target.value) });
 $('#zoom').oninput = (e) => setZoom(e.target.value);
 $('#lens').onchange = (e) => applyCommand({ lens: e.target.value });
-$('#orient').onchange = (e) => { cfg.orient = e.target.value; mem.set('orient', cfg.orient); applyOrientation(true); };
+$('#rotate').onchange = (e) => setRotation(Number(e.target.value));
+$('#rotate-btn').onclick = () => setRotation(cfg.rotate + 90);
 $('#name').onchange = (e) => { cfg.name = e.target.value.trim() || defaultName(); mem.set('name', cfg.name); sendStatus(); };
 
 init();

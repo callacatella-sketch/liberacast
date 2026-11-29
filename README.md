@@ -259,6 +259,8 @@ LiberaCast Cam trasforma il telefono in una webcam, gratis, come fanno app a pag
 
 **Sfondo rimosso (green screen senza green screen)**: nella pagina scegli «Sfondo: Rimosso» e il link per OBS mostra solo te, su sfondo trasparente (oppure «Sfocato»). Usa il modello open source MediaPipe Selfie Segmentation di Google sulla scheda video del PC, con qualsiasi GPU, anche senza RTX (circa 20 ms per fotogramma su una GTX 1660 Ti); il telefono non fa lavoro in più.
 
+**Orizzontale da un telefono di lato**: i telefoni girano l'immagine con lo schermo e quasi sempre la rotazione automatica è spenta. Metti il telefono di lato e premi **Ruota** (sul telefono o dalla dashboard): LiberaCast gira l'immagine sul telefono prima di inviarla, e OBS riceve 1920×1080 dritto.
+
 Dal PC puoi cambiare fotocamera, qualità (720p, 1080p, 4K) e fluidità (30/60 fps), accendere torcia e microfono, regolare lo zoom e oscurare lo schermo del telefono per risparmiare batteria. Tieni la pagina aperta sul telefono, collega il caricabatterie nelle dirette lunghe e attiva «Non disturbare».
 
 ## Collegare i social

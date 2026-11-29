@@ -88,6 +88,7 @@ export async function render(el, ctx) {
         ${(s.fpsMax || 30) >= 50 ? `<select class="sm" data-cmdsel="fps">${['30', '60'].map((v) => `<option value="${v}" ${String(s.fps >= 50 ? 60 : 30) === v ? 'selected' : ''}>${v} fps</option>`).join('')}</select>` : '<span class="small muted">30 fps (massimo del telefono)</span>'}
         <button class="btn sm ${s.mic ? 'primary' : ''}" data-cmd='{"mic":${!s.mic}}'>${icon('mic', 14)} Microfono ${s.mic ? 'acceso' : 'spento'}</button>
         ${s.torchAvailable ? `<button class="btn sm ${s.torch ? 'primary' : ''}" data-cmd='{"torch":${!s.torch}}'>🔦 Torcia</button>` : ''}
+        <button class="btn sm" data-cmd='{"rotate":"next"}' title="Gira l'immagine di 90°: con il telefono di lato ottieni 1920×1080">↻ Ruota immagine${s.rotate ? ` (${s.rotate}°)` : ''}</button>
         <button class="btn sm" data-cmd='{"dim":true}'>🌙 Schermo del telefono scuro</button>
       </div>
       ${s.zoomMax && s.zoomMax > (s.zoomMin ?? 1) ? `<label class="field">Zoom<input type="range" id="zoom" min="${s.zoomMin}" max="${s.zoomMax}" step="0.1" value="${s.zoom || s.zoomMin}"></label>` : ''}` : '';
