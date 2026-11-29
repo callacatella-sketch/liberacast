@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LiberaCast Cam</title>
 <!-- OBS browser source:
-     http://localhost:8080/cam/view.html?token=…[&phone=any|<id>][&fit=cover|contain][&mirror=1][&audio=1][&wait=0][&bg=remove|blur][&frame=auto|off][&seg=gpu|cpu]
+     http://localhost:8080/cam/view.html?token=…[&phone=any|<id>][&fit=cover|contain][&mirror=1][&audio=1][&wait=0][&bg=remove|blur|image][&bgimg=<url>][&frame=auto|off][&seg=gpu|cpu]
      Width/height in OBS: the size of the box it fills (e.g. 1920×1080, 1080×1920, or 720×900 for a person-sized box).
      "Control audio via OBS" to use the phone mic.
-     bg=remove: the person on a transparent background (green screen without a green screen); bg=blur: blurred background.
+     bg=remove: the person on a transparent background (green screen without a green screen); bg=blur: blurred background;
+     bg=image&bgimg=<address of an image>: a picture behind the person.
      frame=auto (default with bg): zooms on the person so they fill the box, standing on its bottom edge; frame=off: whole image.
      frame=auto also works without bg (original background, framing only). seg=cpu: segmentation on the CPU (default gpu, with CPU fallback). -->
 <style>
@@ -36,7 +37,7 @@
   const canvas = document.getElementById('c');
   const wait = document.getElementById('wait');
   const fit = q.get('fit') === 'cover' ? 'cover' : 'contain';
-  const bg = ['remove', 'blur'].includes(q.get('bg')) ? q.get('bg') : null;
+  const bg = ['remove', 'blur', 'image'].includes(q.get('bg')) ? q.get('bg') : null;
   const frame = q.get('frame') ? q.get('frame') === 'auto' : !!bg;
   const processed = bg || frame;
   video.classList.toggle('cover', fit === 'cover');
@@ -58,6 +59,13 @@
       onError: (e) => { console.error('LiberaCast Cam:', e); },
     });
     window.liberacastBg = remover; // for diagnostics
+    if (bg === 'image' && q.get('bgimg')) {
+      const img = new Image(); // any image address (it must allow cross-origin use)
+      img.crossOrigin = 'anonymous';
+      img.onload = () => remover.setBackground(img);
+      img.onerror = () => console.error('LiberaCast Cam: sfondo non trovato', img.src);
+      img.src = q.get('bgimg');
+    }
     if (q.get('stats') === '1') {
       const st = document.getElementById('stats');
       st.style.display = 'block';

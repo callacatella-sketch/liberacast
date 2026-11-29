@@ -1,199 +1,466 @@
-// LiberaCast Cam — background removal and auto-framing: a "green screen without a green screen", free, on any GPU.
-// Person segmentation with Google's MediaPipe Selfie Segmenter (Apache-2.0) on a small GPU copy of each frame (256 px on
-// its longest side, the model's own resolution): frames never travel back to the CPU, only the small mask does.
-// The mask is smoothed over time, blurred at its small size (cheap soft edges) and scaled up onto the full frame.
+// LiberaCast Cam — background removal, virtual background and auto-framing: a "green screen without a green screen",
+// free, on any GPU. Everything after the AI runs on the graphics card (WebGL2), so frames never travel back to the CPU:
+//  1. Person segmentation: Google's MediaPipe Selfie Segmenter (Apache-2.0) on a small copy of the frame (256 px on its
+//     longest side, the model's own resolution).
+//  2. Temporal smoothing with motion awareness: where the mask barely changes it is averaged over several frames (no
+//     flicker around a still person); where it changes a lot (you moved) it follows immediately (no ghosting).
+//  3. Edge refinement: a joint bilateral filter upsamples the small mask using the full-resolution picture as a guide, so
+//     the outline snaps to the real edges of hair, shoulders and hands instead of a blocky, noisy blob.
+//  4. Composition: transparent background ('remove'), blurred room ('blur'), a picture of your choice ('image', with a
+//     touch of "light wrap" so you sit in the scene), or the original background ('none', auto-framing only).
 // Auto-framing zooms on the person (bounding box of the mask, eased over time) so they fill the output, standing on its
-// bottom edge — no tiny figure when the phone is far away. Modes: 'remove' (transparent background), 'blur', or 'none'
-// (original background, auto-framing only).
+// bottom edge — no tiny figure when the phone is far away.
 import { FilesetResolver, ImageSegmenter } from '/vendor/mediapipe/vision_bundle.mjs';
 
 const MODEL = '/vendor/mediapipe/selfie_segmenter.tflite';
 const WORK = 256; // longest side of the segmentation image, in pixels
+const MODES = { remove: 0, blur: 1, image: 2, none: 3 };
 
-const segmenters = {};
-function getSegmenter(delegate) {
-  segmenters[delegate] ||= (async () => {
-    const fileset = await FilesetResolver.forVisionTasks('/vendor/mediapipe/wasm');
-    const make = (d) => ImageSegmenter.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false,
-    });
-    try { return { seg: await make(delegate), delegate }; } catch { return { seg: await make('CPU'), delegate: 'CPU' }; }
-  })();
-  return segmenters[delegate];
+const segmenters = new Map();
+function getSegmenter(delegate, canvas) {
+  if (!segmenters.has(delegate)) {
+    segmenters.set(delegate, (async () => {
+      const fileset = await FilesetResolver.forVisionTasks('/vendor/mediapipe/wasm');
+      const make = (d) => ImageSegmenter.createFromOptions(fileset, {
+        canvas, baseOptions: { modelAssetPath: MODEL, delegate: d }, runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false,
+      });
+      let r;
+      try { r = { seg: await make(delegate), delegate }; } catch { r = { seg: await make('CPU'), delegate: 'CPU' }; }
+      // The canvas is also our output: MediaPipe must not resize it to its input size or draw on it.
+      const runner = Object.values(r.seg).find((v) => v && typeof v.setAutoResizeCanvas === 'function');
+      runner?.setAutoResizeCanvas(false);
+      runner?.setAutoRenderToScreen?.(false);
+      return r;
+    })());
+  }
+  return segmenters.get(delegate);
 }
 
-// Draws `video` into `canvas` (sized by the caller) with the background removed or blurred, optionally auto-framed.
-// delegate: 'GPU' (default, falls back to the CPU when WebGL is missing) or 'CPU'.
-export function startBackgroundRemoval({ video, canvas, mode = 'remove', fit = 'contain', autoFrame = true, fps = 30, delegate = 'GPU', onReady = () => {}, onError = () => {} }) {
-  const out = canvas.getContext('2d');
-  const work = document.createElement('canvas');
-  // GPU path: keep the small copy on the GPU (a CPU canvas would read every full-size video frame back: that was the lag).
+// ------------------------------------------------------------------------------------------------ shaders
+const VS = `#version 300 es
+in vec2 p;
+void main() { gl_Position = vec4(p, 0.0, 1.0); }`;
+
+// Small copy of the picture (mask resolution): the colour reference for the edge filter.
+const FS_GUIDE = `#version 300 es
+precision highp float;
+uniform sampler2D uVideo; uniform vec2 uSize;
+out vec4 o;
+void main() { o = texture(uVideo, gl_FragCoord.xy / uSize); }`;
+
+// Motion-aware temporal smoothing of the raw mask (mask resolution).
+const FS_TEMPORAL = `#version 300 es
+precision highp float;
+uniform highp sampler2D uRaw; uniform sampler2D uPrev; uniform float uFirst; uniform float uFlip;
+out vec4 o;
+void main() {
+  ivec2 c = ivec2(gl_FragCoord.xy);
+  ivec2 rs = textureSize(uRaw, 0);
+  ivec2 rc = uFlip > 0.5 ? ivec2(c.x, rs.y - 1 - c.y) : c;
+  float raw = clamp(texelFetch(uRaw, rc, 0).r, 0.0, 1.0);
+  float prev = texelFetch(uPrev, c, 0).r;
+  float k = uFirst > 0.5 ? 1.0 : mix(0.2, 1.0, smoothstep(0.1, 0.5, abs(raw - prev)));
+  o = vec4(mix(prev, raw, k), 0.0, 0.0, 1.0);
+}`;
+
+// Final picture (output canvas resolution).
+const FS_COMPOSE = `#version 300 es
+precision highp float;
+uniform sampler2D uVideo; uniform sampler2D uMask; uniform sampler2D uGuide; uniform sampler2D uBg;
+uniform vec2 uCanvas; uniform vec3 uXf; uniform vec2 uVideoSize; uniform vec2 uMaskSize;
+uniform int uMode; uniform vec4 uBgXf; uniform vec2 uEdge; uniform float uWrap; uniform float uTint;
+out vec4 o;
+vec3 background(vec2 p, vec2 uv) {
+  if (uMode == 2) return texture(uBg, p / uCanvas * uBgXf.xy + uBgXf.zw).rgb;
+  vec2 c = clamp(uv, 0.0, 1.0);
+  vec2 d = 3.0 / uMaskSize;
+  return 0.25 * (textureLod(uVideo, c + vec2(-d.x, -d.y), 5.0).rgb + textureLod(uVideo, c + vec2(d.x, -d.y), 5.0).rgb
+    + textureLod(uVideo, c + vec2(-d.x, d.y), 5.0).rgb + textureLod(uVideo, c + vec2(d.x, d.y), 5.0).rgb);
+}
+void main() {
+  vec2 p = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y);
+  vec2 uv = (p - uXf.yz) / uXf.x / uVideoSize;
+  bool inside = uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0;
+  if (uMode == 3) { o = inside ? vec4(texture(uVideo, uv).rgb, 1.0) : vec4(0.0); return; }
+  vec3 bg = uMode == 0 ? vec3(0.0) : background(p, uv);
+  if (!inside) { o = uMode == 0 ? vec4(0.0) : vec4(bg, 1.0); return; }
+  vec3 col = texture(uVideo, uv).rgb;
+  vec2 ts = 1.0 / uMaskSize;
+  float c0 = texture(uMask, uv + ts * vec2(-2.0, -2.0)).r, c1 = texture(uMask, uv + ts * vec2(2.0, -2.0)).r;
+  float c2 = texture(uMask, uv + ts * vec2(-2.0, 2.0)).r, c3 = texture(uMask, uv + ts * vec2(2.0, 2.0)).r;
+  float lo = min(min(c0, c1), min(c2, c3)), hi = max(max(c0, c1), max(c2, c3));
+  float m;
+  if (hi < 0.02) m = 0.0;
+  else if (lo > 0.98) m = 1.0;
+  else {
+    // joint bilateral upsampling: neighbours that look like this pixel count more
+    float acc = 0.0, ws = 0.0;
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+      vec2 off = vec2(float(i), float(j));
+      vec2 q = uv + off * ts;
+      vec3 dc = texture(uGuide, q).rgb - col;
+      float w = exp(-dot(off, off) / 4.5 - dot(dc, dc) / 0.012);
+      acc += texture(uMask, q).r * w; ws += w;
+    }
+    m = acc / max(ws, 1e-5);
+  }
+  float a = smoothstep(uEdge.x, uEdge.y, m);
+  // The camera's own frame edges (sides and top) fade out instead of cutting the person with a straight line.
+  vec2 e = smoothstep(vec2(0.0), vec2(0.1), uv) * smoothstep(vec2(0.0), vec2(0.1), 1.0 - uv);
+  a *= e.x * (uv.y < 0.5 ? e.y : 1.0);
+  if (uMode == 0) { o = vec4(col * a, a); return; }
+  if (uMode == 2) { // a touch of the room's light colour on the person, so they sit in the picture
+    vec3 amb = textureLod(uBg, vec2(0.5), 12.0).rgb;
+    col = mix(col, col * amb / max(dot(amb, vec3(0.3333)), 0.05), uTint);
+  }
+  vec3 pc = mix(col, bg, a * (1.0 - a) * 4.0 * uWrap); // light wrap: the edges take a little of the scene's light
+  o = vec4(mix(bg, pc, a), 1.0);
+}`;
+
+function compile(gl, vs, fs) {
+  const sh = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(prog, 0, 'p');
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  const u = {};
+  const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const { name } = gl.getActiveUniform(prog, i); u[name] = gl.getUniformLocation(prog, name); }
+  return { prog, u };
+}
+
+// Draws `video` into `canvas` (sized by the caller). mode: 'remove' | 'blur' | 'image' | 'none'. background: an image
+// (HTMLImageElement / ImageBitmap) for 'image'. delegate: 'GPU' (default, CPU fallback) or 'CPU'.
+export function startBackgroundRemoval({
+  video, canvas, mode = 'remove', background = null, fit = 'contain', autoFrame = true, fps = 30, delegate = 'GPU',
+  edge = [0.42, 0.72], wrap = 0.35, tint = 0.12, onReady = () => {}, onError = () => {},
+}) {
+  const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false });
+  if (!gl) { onError(new Error('WebGL2 non disponibile: attiva l\'accelerazione hardware del browser')); return { stats: {}, setMode() {}, setBackground() {}, stop() {} }; }
+  gl.getExtension('OES_texture_float_linear');
+  gl.getExtension('EXT_color_buffer_float');
+
+  const work = document.createElement('canvas'); // small copy fed to the AI
   const wctx = work.getContext('2d', { willReadFrequently: delegate === 'CPU' });
-  const maskCanvas = document.createElement('canvas');
-  const mctx = maskCanvas.getContext('2d');
-  const softMask = document.createElement('canvas');
-  const sctx = softMask.getContext('2d');
-  const person = document.createElement('canvas');
-  const pctx = person.getContext('2d');
-  let maskData = null;
-  let prev = null;
+  const progGuide = compile(gl, VS, FS_GUIDE);
+  const progTemporal = compile(gl, VS, FS_TEMPORAL);
+  const progCompose = compile(gl, VS, FS_COMPOSE);
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+
+  const tex = (filter, mip = false) => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  };
+  const videoTex = tex(gl.LINEAR, true);
+  const bgTex = tex(gl.LINEAR, true);
+  const rawTex = tex(gl.NEAREST); // CPU-delegate masks are uploaded here
+  const target = (w, h) => {
+    const t = tex(gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fb = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    return { t, fb, w, h };
+  };
+  let guide = null; let masks = null; // masks: [current, previous] ping-pong
+  let bgSize = null;
+  let maskReady = false;
+  let firstMask = true;
+  const pbo = gl.createBuffer();
+  let readback = null; // pending asynchronous mask readback (auto-framing): { sync, w, h }
+  let lastRead = 0;
   let stopped = false;
   let seg = null;
   let lastTs = 0;
   let segTs = 0;
   let frameNo = 0;
   let view = null; // eased crop { cx, bottom, h } in normalized video coordinates
-  const stats = { delegate: null, fps: 0, ms: 0, segMs: 0, coverage: 0 };
+  const stats = { delegate: null, fps: 0, ms: 0, segMs: 0, coverage: 0, gpu: true, flip: null };
   let n = 0;
   let t0 = performance.now();
+  let vw = 0; let vh = 0;
+  let flipRaw = null; // row order of MediaPipe's GPU mask texture, checked once against its CPU copy
 
-  getSegmenter(delegate).then((s) => { seg = s.seg; stats.delegate = s.delegate; onReady(stats); }).catch((e) => onError(e));
+  getSegmenter(delegate, canvas).then((s) => { seg = s.seg; stats.delegate = s.delegate; onReady(stats); }).catch((e) => onError(e));
+
+  function setBackground(img) {
+    background = img || null;
+    bgSize = null;
+    if (!background) return;
+    gl.bindTexture(gl.TEXTURE_2D, bgTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, background);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    bgSize = [background.naturalWidth || background.width, background.naturalHeight || background.height];
+  }
+  if (background) setBackground(background);
 
   // Bounding box of the person in the smoothed mask (normalized), or null when nobody is in view.
-  function personBox(w, h) {
+  function personBox(px, w, h) {
     let minX = w; let maxX = -1; let minY = h; let maxY = -1; let count = 0;
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
-        if (prev[row + x] > 0.5) { count++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+        if (px[(row + x) * 4] > 128) { count++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
       }
     }
+    stats.coverage = count / (w * h);
     if (count < w * h * 0.004) return null;
     return { x0: minX / w, x1: (maxX + 1) / w, y0: minY / h, y1: (maxY + 1) / h };
   }
 
   // Crop so the person fills the output height (with headroom), centered on them, standing on the bottom edge.
-  function updateView(box, vw, vh) {
-    const target = box
+  function updateView(box) {
+    const want = box
       ? { cx: (box.x0 + box.x1) / 2, bottom: box.y1, h: Math.min(1, (box.y1 - box.y0) * 1.12 + 0.03) }
       : { cx: 0.5, bottom: 1, h: 1 };
-    if (!view) { view = { ...target }; return; }
-    const k = box ? 0.08 : 0.02; // ease in ~0.5 s, drift back slowly when nobody is there
-    // small dead zone: ignore tiny movements so the frame does not wobble
-    if (Math.abs(target.cx - view.cx) > 0.01) view.cx += (target.cx - view.cx) * k;
-    if (Math.abs(target.bottom - view.bottom) > 0.01) view.bottom += (target.bottom - view.bottom) * k;
-    if (Math.abs(target.h - view.h) > 0.01) view.h += (target.h - view.h) * k;
+    if (!view) { view = { ...want }; return; }
+    const k = box ? 0.15 : 0.04; // drift back slowly when nobody is there
+    if (Math.abs(want.cx - view.cx) > 0.01) view.cx += (want.cx - view.cx) * k;
+    if (Math.abs(want.bottom - view.bottom) > 0.01) view.bottom += (want.bottom - view.bottom) * k;
+    if (Math.abs(want.h - view.h) > 0.01) view.h += (want.h - view.h) * k;
   }
 
-  // Transform from video pixels to canvas pixels.
-  function transform(vw, vh) {
+  // Transform from video pixels to canvas pixels: [scale, offsetX, offsetY].
+  function transform() {
     const cw = canvas.width; const ch = canvas.height;
     if (!autoFrame || !view) {
       const sc = fit === 'cover' ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh);
       return [sc, (cw - vw * sc) / 2, (ch - vh * sc) / 2];
     }
-    const sc = ch / (view.h * vh); // the crop height fills the canvas height
+    const sc = ch / (view.h * vh);
     const bottomPx = Math.min(view.bottom * vh, vh);
-    const ty = ch - bottomPx * sc; // person's lowest point on the canvas bottom edge
-    const tx = cw / 2 - view.cx * vw * sc; // centered horizontally
-    return [sc, tx, ty];
+    return [sc, cw / 2 - view.cx * vw * sc, ch - bottomPx * sc];
   }
 
-  // One pass per new video frame (requestVideoFrameCallback); if the browser does not report frames for the hidden source
-  // video, a watchdog switches to animation frames.
-  let rvfc = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
-  let lastCall = performance.now();
-  const next = () => (rvfc ? video.requestVideoFrameCallback(frame) : requestAnimationFrame(frame));
-  const watchdog = setInterval(() => {
-    if (!stopped && rvfc && performance.now() - lastCall > 1500 && video.readyState >= 2 && !video.paused) { rvfc = false; next(); }
-  }, 1000);
-  function frame() {
-    if (stopped) return;
-    lastCall = performance.now();
-    next();
-    const vw = video.videoWidth; const vh = video.videoHeight;
-    if (!seg || !vw || video.readyState < 2) return;
+  function draw(fb, w, h) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.viewport(0, 0, w, h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  const bindTex = (unit, t, loc) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(loc, unit); };
+
+  // Reads the smoothed mask back without stalling the GPU (pixel buffer + fence), a few times per second.
+  function pollReadback() {
+    if (!readback) return;
+    const st = gl.clientWaitSync(readback.sync, 0, 0);
+    if (st !== gl.ALREADY_SIGNALED && st !== gl.CONDITION_SATISFIED) return;
+    gl.deleteSync(readback.sync);
+    const px = new Uint8Array(readback.w * readback.h * 4);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const box = personBox(px, readback.w, readback.h);
+    readback = null;
+    if (autoFrame) updateView(box);
+  }
+  function requestReadback() {
     const now = performance.now();
-    if (now - lastTs < 1000 / fps - 2) return; // pace to the camera frame rate
+    if (readback || now - lastRead < 150) return;
+    lastRead = now;
+    const { fb, w, h } = masks[0];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, w * h * 4, gl.STREAM_READ);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    readback = { sync: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), w, h };
+  }
+
+  // MediaPipe shares this WebGL context: put back the state our passes rely on.
+  function resetState() {
+    gl.disable(gl.BLEND); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.DEPTH_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.CULL_FACE);
+    gl.colorMask(true, true, true, true);
+  }
+  function temporalPass(rawTexture, out, prev, first, flip) {
+    gl.bindVertexArray(vao);
+    resetState();
+    gl.useProgram(progTemporal.prog);
+    bindTex(0, rawTexture, progTemporal.u.uRaw);
+    bindTex(1, prev.t, progTemporal.u.uPrev);
+    gl.uniform1f(progTemporal.u.uFirst, first ? 1 : 0);
+    gl.uniform1f(progTemporal.u.uFlip, flip ? 1 : 0);
+    draw(out.fb, out.w, out.h);
+    gl.bindVertexArray(null);
+  }
+
+  // Row order of MediaPipe's GPU mask texture compared with the image: checked on the CPU copy of a mask with enough
+  // contrast between its top and bottom thirds (a person is usually lower in the frame).
+  function detectFlip(mask, w, h) {
+    const f = mask.getAsFloat32Array(); // CPU copy, top row first
+    const third = Math.floor(h / 3) * w;
+    let top = 0; let bottom = 0;
+    for (let i = 0; i < third; i++) { top += f[i]; bottom += f[f.length - 1 - i]; }
+    if (Math.abs(top - bottom) < third * 0.05) return null; // not enough contrast yet: check again on the next mask
+    const scratch = target(w, h);
+    temporalPass(mask.getAsWebGLTexture(), scratch, masks[1], true, false);
+    const px = new Uint8Array(w * h * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, scratch.fb);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let gTop = 0; let gBottom = 0;
+    for (let i = 0; i < third; i++) { gTop += px[i * 4]; gBottom += px[(w * h - 1 - i) * 4]; }
+    gl.deleteFramebuffer(scratch.fb); gl.deleteTexture(scratch.t);
+    return (top > bottom) !== (gTop > gBottom);
+  }
+
+  // Runs the AI on the small copy and folds its mask into the smoothed one (on the GPU).
+  function segment(now) {
+    const ww = masks[0].w; const wh = masks[0].h;
+    wctx.drawImage(video, 0, 0, ww, wh);
+    segTs = Math.max(now, segTs + 1); // MediaPipe needs strictly increasing timestamps
+    const ts = performance.now();
+    const res = seg.segmentForVideo(work, segTs);
+    const mask = res.confidenceMasks?.[0];
+    if (!mask) { res.close?.(); return; }
+    let rawTexture;
+    if (stats.delegate === 'GPU' && mask.hasWebGLTexture?.()) {
+      if (flipRaw === null) { flipRaw = detectFlip(mask, ww, wh); stats.flip = flipRaw; }
+      rawTexture = mask.getAsWebGLTexture();
+    } else {
+      const f = mask.getAsFloat32Array();
+      const u8 = new Uint8Array(f.length);
+      for (let i = 0; i < f.length; i++) u8[i] = f[i] * 255;
+      gl.bindTexture(gl.TEXTURE_2D, rawTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, ww, wh, 0, gl.RED, gl.UNSIGNED_BYTE, u8);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      rawTexture = rawTex;
+    }
+    masks.reverse(); // masks[0] = output, masks[1] = previous
+    temporalPass(rawTexture, masks[0], masks[1], firstMask, rawTexture !== rawTex && flipRaw);
+    res.close?.();
+    firstMask = false;
+    maskReady = true;
+    stats.segMs = Math.round((stats.segMs * 9 + (performance.now() - ts)) / 10);
+  }
+
+  // One pass per new video frame (requestVideoFrameCallback, any frame rate up to 60). If the browser stops reporting
+  // frames (some do for a hidden source video, or during a stall), animation frames take over at the camera's usual rate
+  // until it reports frames again.
+  const hasRvfc = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+  let rvfcArmed = false;
+  let lastRvfc = 0;
+  const armRvfc = () => {
+    if (!hasRvfc || rvfcArmed || stopped) return;
+    rvfcArmed = true;
+    video.requestVideoFrameCallback(() => { rvfcArmed = false; lastRvfc = performance.now(); frame(true); armRvfc(); });
+  };
+  function loop() {
+    if (stopped) return;
+    requestAnimationFrame(loop);
+    armRvfc();
+    if (performance.now() - lastRvfc > 500) frame(false);
+  }
+
+  function frame(newFrame) {
+    if (stopped || gl.isContextLost() || !seg || !video.videoWidth || video.readyState < 2) return;
+    const now = performance.now();
+    if (!newFrame && now - lastTs < 1000 / fps - 2) return; // fallback: pace to the camera's usual frame rate
     lastTs = now;
     const t = performance.now();
-
-    // Segmentation is the costly part: when it takes long (busy GPU, e.g. a game running), refresh the mask every other
-    // frame and reuse it in between; the picture itself is still drawn at the full frame rate.
-    frameNo++;
-    const segEvery = mode === 'none' ? 4 : stats.segMs > 9 ? 2 : 1; // framing only needs the outline now and then
-    if (!prev || frameNo % segEvery === 0) {
-      // 1. Segment a small copy of the frame.
-      const ww = vw >= vh ? WORK : Math.max(16, Math.round((WORK * vw) / vh));
-      const wh = vw >= vh ? Math.max(16, Math.round((WORK * vh) / vw)) : WORK;
-      if (work.width !== ww || work.height !== wh) {
-        work.width = ww; work.height = wh; maskCanvas.width = ww; maskCanvas.height = wh; softMask.width = ww; softMask.height = wh;
-        maskData = mctx.createImageData(ww, wh); prev = null;
+    try {
+      if (video.videoWidth !== vw || video.videoHeight !== vh || !masks) {
+        vw = video.videoWidth; vh = video.videoHeight;
+        const ww = vw >= vh ? WORK : Math.max(16, Math.round((WORK * vw) / vh));
+        const wh = vw >= vh ? Math.max(16, Math.round((WORK * vh) / vw)) : WORK;
+        work.width = ww; work.height = wh;
+        for (const m of masks || []) { gl.deleteFramebuffer(m.fb); gl.deleteTexture(m.t); }
+        if (guide) { gl.deleteFramebuffer(guide.fb); gl.deleteTexture(guide.t); }
+        masks = [target(ww, wh), target(ww, wh)];
+        guide = target(ww, wh);
+        firstMask = true; maskReady = false; flipRaw = null;
+        if (readback) { gl.deleteSync(readback.sync); readback = null; }
       }
-      wctx.drawImage(video, 0, 0, ww, wh);
-      let conf;
-      try {
-        segTs = Math.max(now, segTs + 1); // MediaPipe needs strictly increasing timestamps
-        const ts = performance.now();
-        const res = seg.segmentForVideo(work, segTs);
-        conf = res.confidenceMasks?.[0]?.getAsFloat32Array();
-        res.close?.();
-        stats.segMs = Math.round((stats.segMs * 9 + (performance.now() - ts)) / 10);
-      } catch (e) { onError(e); return; }
-      if (!conf) return;
+      pollReadback();
 
-      // 2. Mask: temporal smoothing (less flicker) and a soft threshold; edges softened at the small size (cheap).
-      if (!prev || prev.length !== conf.length) prev = new Float32Array(conf);
-      const px = maskData.data;
-      let covered = 0;
-      for (let i = 0; i < conf.length; i++) {
-        const c = prev[i] * 0.45 + conf[i] * 0.55;
-        prev[i] = c;
-        let a = (c - 0.3) / 0.4;
-        a = a < 0 ? 0 : a > 1 ? 1 : a * a * (3 - 2 * a);
-        if (a > 0.5) covered++;
-        px[i * 4 + 3] = a * 255;
-      }
-      mctx.putImageData(maskData, 0, 0);
-      sctx.clearRect(0, 0, ww, wh);
-      sctx.filter = 'blur(1px)';
-      sctx.drawImage(maskCanvas, 0, 0);
-      sctx.filter = 'none';
-      stats.coverage = covered / conf.length;
-      if (autoFrame) updateView(personBox(ww, wh), vw, vh);
-    }
+      // 1. Picture on the GPU (with mipmaps: a cheap blur and a clean small copy).
+      gl.bindTexture(gl.TEXTURE_2D, videoTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      gl.generateMipmap(gl.TEXTURE_2D);
 
-    // 3. Compose on the output canvas (only its own size is drawn: small canvas = little work).
-    const [sc, tx, ty] = transform(vw, vh);
-    if (mode !== 'none') {
-      if (person.width !== canvas.width || person.height !== canvas.height) { person.width = canvas.width; person.height = canvas.height; }
-      pctx.setTransform(1, 0, 0, 1, 0, 0);
-      pctx.globalCompositeOperation = 'source-over';
-      pctx.clearRect(0, 0, person.width, person.height);
-      pctx.setTransform(sc, 0, 0, sc, tx, ty);
-      pctx.drawImage(video, 0, 0, vw, vh);
-      pctx.globalCompositeOperation = 'destination-in';
-      pctx.imageSmoothingEnabled = true;
-      pctx.imageSmoothingQuality = 'medium';
-      pctx.drawImage(softMask, 0, 0, vw, vh);
-      pctx.globalCompositeOperation = 'source-over';
-      pctx.setTransform(1, 0, 0, 1, 0, 0);
-    }
+      // 2. Mask. The AI is the costly part: with the original background it only frames, so it runs less often; when the
+      // GPU is busy (a game running) the mask is refreshed every other frame.
+      frameNo++;
+      const segEvery = mode === 'none' ? 4 : stats.segMs > 9 ? 2 : 1;
+      if (!maskReady || frameNo % segEvery === 0) segment(now);
+      if (!maskReady) return;
+      if (autoFrame || frameNo % 15 === 0) requestReadback();
 
-    out.setTransform(1, 0, 0, 1, 0, 0);
-    out.clearRect(0, 0, canvas.width, canvas.height);
-    if (mode === 'none') {
-      out.setTransform(sc, 0, 0, sc, tx, ty);
-      out.drawImage(video, 0, 0, vw, vh);
-      out.setTransform(1, 0, 0, 1, 0, 0);
-    } else if (mode === 'blur') {
-      out.setTransform(sc, 0, 0, sc, tx, ty);
-      out.filter = 'blur(14px)';
-      out.drawImage(video, 0, 0, vw, vh);
-      out.filter = 'none';
-      out.setTransform(1, 0, 0, 1, 0, 0);
-    }
-    if (mode !== 'none') out.drawImage(person, 0, 0);
+      gl.bindVertexArray(vao);
+      resetState();
+      gl.useProgram(progGuide.prog);
+      bindTex(0, videoTex, progGuide.u.uVideo);
+      gl.uniform2f(progGuide.u.uSize, guide.w, guide.h);
+      draw(guide.fb, guide.w, guide.h);
+
+      // 3. Compose on the output canvas.
+      const [sc, tx, ty] = transform();
+      const m = MODES[mode] ?? 0;
+      const useImage = m === 2 && bgSize;
+      const u = progCompose.u;
+      gl.useProgram(progCompose.prog);
+      bindTex(0, videoTex, u.uVideo);
+      bindTex(1, masks[0].t, u.uMask);
+      bindTex(2, guide.t, u.uGuide);
+      bindTex(3, bgTex, u.uBg);
+      gl.uniform2f(u.uCanvas, canvas.width, canvas.height);
+      gl.uniform3f(u.uXf, sc, tx, ty);
+      gl.uniform2f(u.uVideoSize, vw, vh);
+      gl.uniform2f(u.uMaskSize, masks[0].w, masks[0].h);
+      gl.uniform1i(u.uMode, m === 2 && !useImage ? 1 : m); // picture not loaded yet: blurred room meanwhile
+      gl.uniform2f(u.uEdge, edge[0], edge[1]);
+      gl.uniform1f(u.uWrap, wrap);
+      gl.uniform1f(u.uTint, tint);
+      if (useImage) { // cover-fit the picture into the canvas
+        const [bw, bh] = bgSize;
+        const s = Math.max(canvas.width / bw, canvas.height / bh);
+        const fw = canvas.width / (bw * s); const fh = canvas.height / (bh * s);
+        gl.uniform4f(u.uBgXf, fw, fh, (1 - fw) / 2, (1 - fh) / 2);
+      } else gl.uniform4f(u.uBgXf, 1, 1, 0, 0);
+      draw(null, canvas.width, canvas.height);
+      gl.bindVertexArray(null);
+      gl.activeTexture(gl.TEXTURE0);
+    } catch (e) { onError(e); return; }
 
     stats.ms = Math.round((stats.ms * 9 + (performance.now() - t)) / 10);
     n++;
     if (now - t0 >= 2000) { stats.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; }
   }
-  next();
+  loop();
 
   return {
     stats,
-    setMode(m) { mode = m; },
-    stop() { stopped = true; clearInterval(watchdog); out.clearRect(0, 0, canvas.width, canvas.height); },
+    setMode(md) { mode = md; },
+    setBackground,
+    stop() {
+      stopped = true;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    },
   };
 }
