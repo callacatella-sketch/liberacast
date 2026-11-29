@@ -25,24 +25,25 @@ console.log(`access units: ${aus.length}, keyframes: ${aus.filter(isKey).length}
 
 const mattes = [];
 const m = new Matting({ name: 'test', onMatte: (pts, w, h, alpha) => mattes.push({ pts, w, h, alpha }) });
-m.setMeta({ width: 1920, height: 1080, rotate: 90, mirror: false });
+const FPS = Number(process.env.FPS) || 30; // FPS=60 checks that every frame of a 60 fps stream gets its matte
+m.setMeta({ width: 1920, height: 1080, rotate: 90, mirror: false, fps: FPS });
 m.setup(Buffer.alloc(0));
 // wait for the engine
 for (let i = 0; i < 600 && engineInfo.state !== 'ready'; i++) await new Promise((r) => setTimeout(r, 200));
 console.log('engine', engineInfo);
 const sent = [];
 for (let k = 0; k < aus.length; k++) {
-  const pts = 1_000_000n + BigInt(k) * 33_333n;
+  const pts = 1_000_000n + BigInt(k) * BigInt(Math.round(1e6 / FPS));
   sent.push(pts);
   m.video(pts, isKey(aus[k]), aus[k]);
-  await new Promise((r) => setTimeout(r, 33));
+  await new Promise((r) => setTimeout(r, 1000 / FPS));
 }
 await new Promise((r) => setTimeout(r, 1500));
 m.stop();
 
 let ok = true;
 const check = (name, cond, extra = '') => { console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${extra ? ` — ${extra}` : ''}`); if (!cond) ok = false; };
-check('mattes produced', mattes.length > aus.length / 4, `${mattes.length} mattes for ${aus.length} frames`);
+check('mattes produced', mattes.length > aus.length * (process.env.FPS ? 0.9 : 0.25), `${mattes.length} mattes for ${aus.length} frames`);
 check('every matte carries a timestamp that was sent', mattes.every((x) => sent.includes(x.pts)));
 const last = mattes.at(-1);
 check('upright portrait size', last && last.w < last.h, last && `${last.w}×${last.h}`);

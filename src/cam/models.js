@@ -12,15 +12,24 @@ import path from 'node:path';
 import { config } from '../config.js';
 import { log } from '../events.js';
 
+// fp32 for the browser (WebGPU) and the CPU; fp16 for graphics cards through DirectML (same output, faster).
 const RVM = {
-  url: 'https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx',
-  sha256: '88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828',
-  size: 14975696,
-  file: 'rvm_mobilenetv3_fp32_liberacast.onnx',
+  fp32: {
+    url: 'https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx',
+    sha256: '88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828',
+    size: 14975696,
+    file: 'rvm_mobilenetv3_fp32_liberacast.onnx',
+  },
+  fp16: {
+    url: 'https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp16.onnx',
+    sha256: '6a0d5ce6cc17702613be548559879b4521ed424cfe14ddc48d1acaa44d616f64',
+    size: 7503483,
+    file: 'rvm_mobilenetv3_fp16_liberacast.onnx',
+  },
 };
 
 const dir = () => path.join(config.dataDir, 'models');
-export const rvmPath = () => path.join(dir(), RVM.file);
+export const rvmPath = (precision = 'fp32') => path.join(dir(), RVM[precision].file);
 
 // Sets ceil_mode=0 on every AveragePool (AttributeProto bytes: name "ceil_mode", then field 3 varint i = 1).
 function patchCeilMode(buf) {
@@ -32,25 +41,27 @@ function patchCeilMode(buf) {
   return n;
 }
 
-let pending = null;
+const pending = {};
 // Resolves to the local model path, downloading it the first time.
-export function ensureRvm() {
-  if (fs.existsSync(rvmPath())) return Promise.resolve(rvmPath());
-  pending ||= (async () => {
-    log('info', 'cam', 'Scarico il modello Robust Video Matting (15 MB, una volta sola)…');
-    const res = await fetch(RVM.url, { redirect: 'follow' });
+export function ensureRvm(precision = 'fp32') {
+  const m = RVM[precision];
+  const file = rvmPath(precision);
+  if (fs.existsSync(file)) return Promise.resolve(file);
+  pending[precision] ||= (async () => {
+    log('info', 'cam', `Scarico il modello Robust Video Matting ${precision} (${Math.round(m.size / 1e6)} MB, una volta sola)…`);
+    const res = await fetch(m.url, { redirect: 'follow' });
     if (!res.ok) throw new Error(`download del modello non riuscito (${res.status})`);
     const buf = Buffer.from(await res.arrayBuffer());
     const hash = crypto.createHash('sha256').update(buf).digest('hex');
-    if (hash !== RVM.sha256) throw new Error('il modello scaricato non corrisponde (impronta SHA-256 diversa)');
+    if (hash !== m.sha256) throw new Error('il modello scaricato non corrisponde (impronta SHA-256 diversa)');
     const patched = patchCeilMode(buf);
     if (patched !== 3) throw new Error(`modello inatteso (${patched} nodi AveragePool)`);
     fs.mkdirSync(dir(), { recursive: true });
-    const tmp = `${rvmPath()}.part`;
+    const tmp = `${file}.part`;
     fs.writeFileSync(tmp, buf);
-    fs.renameSync(tmp, rvmPath());
-    log('info', 'cam', 'Modello Robust Video Matting pronto');
-    return rvmPath();
-  })().finally(() => { pending = null; });
-  return pending;
+    fs.renameSync(tmp, file);
+    log('info', 'cam', `Modello Robust Video Matting ${precision} pronto`);
+    return file;
+  })().finally(() => { delete pending[precision]; });
+  return pending[precision];
 }

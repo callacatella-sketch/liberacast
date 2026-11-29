@@ -5,8 +5,8 @@
 //
 // Pipeline per phone: FFmpeg decodes the stream, shrinks it and turns it upright (8-bit planar RGB); a worker thread
 // (matting-worker.js) runs the model on the newest frame whenever it is free — never a backlog — and each alpha matte goes
-// to the viewers with the timestamp of its frame, so they pair picture and matte exactly. On a GTX 1660 Ti that is about
-// 20 ms per frame: every frame of a 60 fps stream gets its own matte.
+// to the viewers with the timestamp of its frame, so they pair picture and matte exactly. The worker overlaps the CPU work
+// with the GPU's: on a GTX 1660 Ti every frame of a 60 fps stream gets its own matte.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
@@ -14,7 +14,7 @@ import { log } from '../events.js';
 import { ffmpegPath } from '../media/ffmpeg.js';
 import { ensureRvm } from './models.js';
 
-const LONG = 640; // longest side given to the model (multiple of 32: its pooled sides stay even)
+const LONG = 576; // longest side given to the model (multiple of 32: its pooled sides stay even); 60 mattes/s on a GTX 1660 Ti
 
 export const matteSize = (w, h) => {
   const r32 = (x) => Math.max(32, Math.round(x / 32) * 32);
@@ -32,12 +32,12 @@ function getWorker() {
   engineInfo.state = 'loading';
   const w = { ready: false, thread: null };
   worker = w;
-  ensureRvm().then((model) => {
+  Promise.all([ensureRvm('fp16'), ensureRvm('fp32')]).then(([fp16, fp32]) => {
     const [mw, mh] = matteSize(1080, 1920);
     let ok = true;
     try { import.meta.resolve?.('onnxruntime-node'); } catch { ok = false; }
     if (!ok) throw new Error('onnxruntime-node non installato');
-    const t = new Worker(fileURLToPath(new URL('./matting-worker.js', import.meta.url)), { workerData: { model, w: mw, h: mh } });
+    const t = new Worker(fileURLToPath(new URL('./matting-worker.js', import.meta.url)), { workerData: { models: { fp16, fp32 }, w: mw, h: mh } });
     w.thread = t;
     t.on('message', (m) => {
       if (m.type === 'log') log('info', 'cam', `Ritaglio sul PC: ${m.msg}`);
@@ -50,6 +50,7 @@ function getWorker() {
         Object.assign(engineInfo, { state: 'error', error: m.message });
         log('warn', 'cam', `Ritaglio sul PC non disponibile: ${m.message}`);
       } else if (m.type === 'matte') instances.get(m.id)?.onWorkerMatte(m);
+      else if (m.type === 'skipped') { const i = instances.get(m.id); if (i) i.stats.skipped = (i.stats.skipped || 0) + 1; }
     });
     t.on('error', (e) => { Object.assign(engineInfo, { state: 'error', error: e.message }); log('warn', 'cam', `Ritaglio sul PC: ${e.message}`); });
     t.on('exit', () => { if (worker === w) worker = null; });
@@ -139,13 +140,10 @@ export class Matting {
         if (pts === undefined) continue;
         this.stats.frames++;
         this.tick('f');
-        // At 60 fps the model takes every other frame (30 mattes/s, regular); viewers blend the two nearest for the
-        // frames in between. At 30 fps, every frame.
-        if ((this.meta.fps || 30) >= 50 && (this.decoded = (this.decoded || 0) + 1) % 2) continue;
-        // Keep only the newest frame for the worker: never fall behind the live picture.
-        this.latest = { pts, planes: cur };
+        // Every frame goes to the worker, which analyses them all when the GPU keeps up (60 per second on a GTX 1660 Ti)
+        // and otherwise only ever the newest; viewers blend the two nearest mattes for any frame it had to skip.
+        this.send(pts, cur);
         cur = new Uint8Array(frameBytes);
-        this.pump();
       }
     });
     this.ff = ff;
@@ -170,17 +168,15 @@ export class Matting {
     return false;
   }
 
-  pump() {
-    if (this.busy || !this.latest || this.stopped || !this.worker?.ready) return;
-    const { pts, planes } = this.latest;
-    this.latest = null;
-    this.busy = true;
+  send(pts, planes) {
+    if (this.stopped || !this.worker?.ready) return;
     const [w, h] = this.size;
     this.worker.thread.postMessage({ type: 'frame', id: this.id, pts, w, h, planes: planes.buffer }, [planes.buffer]);
   }
 
+  pump() { /* frames are sent as they come (see send) */ }
+
   onWorkerMatte(m) {
-    this.busy = false;
     if (!m.error && !this.stopped) {
       this.onMatte(m.pts, m.w, m.h, new Uint8Array(m.alpha));
       this.stats.mattes++;
@@ -189,7 +185,6 @@ export class Matting {
       const at = this.arrived.get(m.pts);
       if (at) this.stats.latencyMs = Math.round((this.stats.latencyMs * 9 + (performance.now() - at)) / 10);
     } else if (m.error && Date.now() - (this.lastErr || 0) > 10000) { this.lastErr = Date.now(); log('warn', 'cam', `Ritaglio sul PC: ${m.error}`); }
-    this.pump();
   }
 
   tick(k) {
