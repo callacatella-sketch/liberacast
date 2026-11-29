@@ -70,6 +70,31 @@ out vec4 o;
 void main() { o = texture(uVideo, vuv(gl_FragCoord.xy / uSize)); }`;
 
 // Motion-aware temporal smoothing of the raw mask (mask resolution).
+// Mattes computed on the PC (native phones). A and B are the mattes of the two nearest analysed frames, blended for a
+// frame in between (60 fps with a matte every other frame). Then motion-guided stabilisation: where the picture itself
+// did not change (still hair, shoulders), the outline is averaged over a few frames — the shimmer of fine strands goes
+// away; where something moved, the new outline is taken at once — no trail behind a movement.
+const FS_PCMATTE = `#version 300 es
+precision highp float;
+uniform sampler2D uA; uniform sampler2D uB; uniform float uMix;
+uniform sampler2D uPrev; uniform sampler2D uGNow; uniform sampler2D uGPrev;
+uniform float uFirst; uniform float uKStatic;
+out vec4 o;
+void main() {
+  ivec2 c = ivec2(gl_FragCoord.xy);
+  ivec2 hi = textureSize(uA, 0) - 1;
+  float raw = mix(texelFetch(uA, c, 0).r, texelFetch(uB, c, 0).r, uMix);
+  float prev = texelFetch(uPrev, c, 0).r;
+  float mot = 0.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    ivec2 q = clamp(c + ivec2(i, j), ivec2(0), hi);
+    mot += length(texelFetch(uGNow, q, 0).rgb - texelFetch(uGPrev, q, 0).rgb);
+  }
+  mot /= 9.0;
+  float k = uFirst > 0.5 ? 1.0 : mix(uKStatic, 1.0, smoothstep(0.02, 0.07, mot));
+  o = vec4(mix(prev, raw, k), 0.0, 0.0, 1.0);
+}`;
+
 const FS_TEMPORAL = `#version 300 es
 precision highp float;
 uniform highp sampler2D uRaw; uniform sampler2D uPrev; uniform float uFirst; uniform float uFlip; uniform float uKmin;
@@ -198,6 +223,7 @@ export function startBackgroundRemoval({
   const progTemporal = compile(gl, VS, FS_TEMPORAL);
   const progCompose = compile(gl, VS, FS_COMPOSE);
   const progPack = compile(gl, VS, FS_PACK);
+  const progPc = compile(gl, VS, FS_PCMATTE);
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
   const vbo = gl.createBuffer();
@@ -221,7 +247,11 @@ export function startBackgroundRemoval({
   const rawTex = tex(gl.NEAREST); // CPU-delegate masks are uploaded here
   const rvmTex = tex(gl.NEAREST); // RVM alpha mattes (float32) are uploaded here
   const pcTex = tex(gl.NEAREST); // mattes computed on the PC (8-bit), pushed with their frames
-  let rot = 0; let mirror = 0; // orientation of the picture in videoTex (pushed frames only)
+  let rot = 0; let mirror = 0; // orientation of the picture in curTex (pushed frames only)
+  let curTex = videoTex; // the picture being composed: the video element's copy, or a pushed frame from the ring
+  const ring = []; // pushed frames waiting for their matte: { tex, ts, w, h, rot, mirror }
+  const matteTexs = []; // uploaded PC mattes, reused: { tex, ts }
+  let guides = null; // [current, previous] small copies of the picture (motion detection)
   let lastPush = 0;
   const target = (w, h) => {
     const t = tex(gl.LINEAR);
@@ -288,7 +318,8 @@ export function startBackgroundRemoval({
       })
       .catch((e) => { stats.engineError = String(e?.message || e); stats.engineState = 'unavailable'; });
   }
-  const edges = () => edge || (/^rvm/.test(stats.engine || '') ? [0.06, 0.94] : [0.42, 0.72]);
+  // RVM gives a real soft matte: keep it soft (hardening it makes fine hair blink in and out).
+  const edges = () => edge || (stats.engine === 'rvm-pc' ? [0.02, 0.98] : /^rvm/.test(stats.engine || '') ? [0.06, 0.94] : [0.42, 0.72]);
 
   function setBackground(img) {
     background = img || null;
@@ -520,7 +551,7 @@ export function startBackgroundRemoval({
   function frame(newFrame) {
     if (performance.now() - lastPush < 500) return; // frames are being pushed with PC mattes (native phones)
     if (stopped || gl.isContextLost() || !(rvm || seg) || !video.videoWidth || video.readyState < 2) return;
-    rot = 0; mirror = 0;
+    rot = 0; mirror = 0; curTex = videoTex;
     const now = performance.now();
     if (!newFrame && now - lastTs < 1000 / fps - 2) return; // fallback: pace to the camera's usual frame rate
     lastTs = now;
@@ -547,6 +578,7 @@ export function startBackgroundRemoval({
         if (guide) { gl.deleteFramebuffer(guide.fb); gl.deleteTexture(guide.t); }
         masks = [target(ww, wh), target(ww, wh)];
         guide = target(ww, wh);
+        guides = null; // the pushed-frame guides shared one of the textures just released
         firstMask = true; maskReady = false; flipRaw = null;
         if (readback) { gl.deleteSync(readback.sync); readback = null; }
       }
@@ -572,16 +604,22 @@ export function startBackgroundRemoval({
   }
 
   // Guide picture, final composition and stats: shared by the video path and pushed frames.
-  function composite(now, t) {
+  function renderGuide(into) {
+    gl.bindVertexArray(vao);
+    resetState();
+    gl.useProgram(progGuide.prog);
+    gl.uniform1i(progGuide.u.uRot, rot); gl.uniform1f(progGuide.u.uMirror, mirror);
+    bindTex(0, curTex, progGuide.u.uVideo);
+    gl.uniform2f(progGuide.u.uSize, into.w, into.h);
+    draw(into.fb, into.w, into.h);
+  }
+
+  function composite(now, t, guideDone = false) {
       if (autoFrame || frameNo % 15 === 0) requestReadback();
 
+      if (!guideDone) renderGuide(guide);
       gl.bindVertexArray(vao);
       resetState();
-      gl.useProgram(progGuide.prog);
-      gl.uniform1i(progGuide.u.uRot, rot); gl.uniform1f(progGuide.u.uMirror, mirror);
-      bindTex(0, videoTex, progGuide.u.uVideo);
-      gl.uniform2f(progGuide.u.uSize, guide.w, guide.h);
-      draw(guide.fb, guide.w, guide.h);
 
       // 3. Compose on the output canvas.
       const [sc, tx, ty] = transform();
@@ -589,7 +627,7 @@ export function startBackgroundRemoval({
       const useImage = m === 2 && bgSize;
       const u = progCompose.u;
       gl.useProgram(progCompose.prog);
-      bindTex(0, videoTex, u.uVideo);
+      bindTex(0, curTex, u.uVideo);
       bindTex(1, masks[0].t, u.uMask);
       bindTex(2, guide.t, u.uGuide);
       bindTex(3, bgTex, u.uBg);
@@ -619,54 +657,90 @@ export function startBackgroundRemoval({
     if (now - t0 >= 2000) { stats.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; }
   }
 
-  // A frame straight from the decoder (native phones), with the matte LiberaCast computed on the PC for that very frame
-  // (Robust Video Matting on the PC's GPU). Picture and outline always match; the frame is closed here.
-  // meta: { rotate, mirror } — how the picture must be turned to stand upright. matte: { w, h, data } or null.
-  function pushFrame(vf, meta, matte) {
+  // Native phones with mattes computed on the PC. pushFrame() uploads a decoded frame at once into a small ring of GPU
+  // textures (the decoder gets its frame back immediately); presentFrame() shows it when its matte is known: its own,
+  // or a blend of the two nearest (60 fps with a matte every other frame). Picture and outline always match.
+  function pushFrame(vf, meta) {
     lastPush = performance.now();
-    const t = performance.now();
     try {
       if (stopped || gl.isContextLost()) return;
+      let slot = ring.find((s) => s.ts === null);
+      if (!slot && ring.length < 10) { slot = { tex: tex(gl.LINEAR, true), ts: null }; ring.push(slot); }
+      if (!slot) slot = ring.reduce((a, c) => (c.ts < a.ts ? c : a)); // all busy: reuse the oldest
       const r = ((((meta?.rotate || 0) % 360) + 360) % 360) / 90 | 0;
-      rot = r; mirror = meta?.mirror ? 1 : 0;
-      const fw = vf.displayWidth; const fh = vf.displayHeight;
-      vw = r % 2 ? fh : fw; vh = r % 2 ? fw : fh;
-      gl.bindTexture(gl.TEXTURE_2D, videoTex);
+      Object.assign(slot, { ts: vf.timestamp, w: vf.displayWidth, h: vf.displayHeight, rot: r, mirror: meta?.mirror ? 1 : 0 });
+      gl.bindTexture(gl.TEXTURE_2D, slot.tex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, vf);
       gl.generateMipmap(gl.TEXTURE_2D);
-      if (matte) {
-        const key = `pc:${matte.w}x${matte.h}`;
-        if (key !== sizeKey || !masks) {
+    } catch (e) { onError(e); } finally { vf.close(); }
+  }
+
+  function matteTexture(m) {
+    let e = matteTexs.find((x) => x.ts === m.ts && x.w === m.w);
+    if (e) return e.tex;
+    e = matteTexs.length < 4 ? { tex: tex(gl.NEAREST) } : matteTexs.reduce((a, c) => (c.used < a.used ? c : a));
+    if (!matteTexs.includes(e)) matteTexs.push(e);
+    Object.assign(e, { ts: m.ts, w: m.w, used: performance.now() });
+    gl.bindTexture(gl.TEXTURE_2D, e.tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, m.w, m.h, 0, gl.RED, gl.UNSIGNED_BYTE, m.data);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    return e.tex;
+  }
+
+  // a, b: mattes { ts, w, h, data } (b may be null); mix: 0 = a, 1 = b.
+  function presentFrame(ts, a, b, mix = 0) {
+    lastPush = performance.now();
+    const t = performance.now();
+    const slot = ring.find((s) => s.ts === ts);
+    if (!slot) return;
+    try {
+      if (stopped || gl.isContextLost()) return;
+      curTex = slot.tex; rot = slot.rot; mirror = slot.mirror;
+      vw = rot % 2 ? slot.h : slot.w; vh = rot % 2 ? slot.w : slot.h;
+      const m = a || b;
+      if (m) {
+        const key = `pc:${m.w}x${m.h}`;
+        if (key !== sizeKey || !masks || !guides) {
           sizeKey = key;
-          for (const m of masks || []) { gl.deleteFramebuffer(m.fb); gl.deleteTexture(m.t); }
-          if (guide) { gl.deleteFramebuffer(guide.fb); gl.deleteTexture(guide.t); }
-          masks = [target(matte.w, matte.h), target(matte.w, matte.h)];
-          guide = target(matte.w, matte.h);
+          for (const x of [...(masks || []), ...(guides || [])]) { gl.deleteFramebuffer(x.fb); gl.deleteTexture(x.t); }
+          if (guide && !guides?.includes(guide)) { gl.deleteFramebuffer(guide.fb); gl.deleteTexture(guide.t); }
+          masks = [target(m.w, m.h), target(m.w, m.h)];
+          guides = [target(m.w, m.h), target(m.w, m.h)];
           firstMask = true; maskReady = false;
           if (readback) { gl.deleteSync(readback.sync); readback = null; }
         }
-        if (matte !== pushFrame.last) { // the same matte may serve a frame the AI skipped
-          pushFrame.last = matte;
-          gl.bindTexture(gl.TEXTURE_2D, pcTex);
-          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, matte.w, matte.h, 0, gl.RED, gl.UNSIGNED_BYTE, matte.data);
-          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-          masks.reverse();
-          temporalPass(pcTex, masks[0], masks[1], true, false, 1); // as is: RVM is stable by itself, blending would lag
-          firstMask = false;
-          maskReady = true;
-          stats.engine = 'rvm-pc'; stats.delegate = 'PC';
-          aiN++;
-          if (t - aiT0 >= 2000) { stats.aiFps = Math.round((aiN * 1000) / (t - aiT0)); aiN = 0; aiT0 = t; }
-        }
+        guides.reverse(); // guides[1] = previous picture
+        renderGuide(guides[0]);
+        guide = guides[0];
+        const ta = matteTexture(a || b); const tb = b ? matteTexture(b) : ta;
+        masks.reverse();
+        gl.bindVertexArray(vao);
+        resetState();
+        gl.useProgram(progPc.prog);
+        bindTex(0, ta, progPc.u.uA);
+        bindTex(1, tb, progPc.u.uB);
+        bindTex(2, masks[1].t, progPc.u.uPrev);
+        bindTex(3, guides[0].t, progPc.u.uGNow);
+        bindTex(4, guides[1].t, progPc.u.uGPrev);
+        gl.uniform1f(progPc.u.uMix, b && a ? mix : 0);
+        gl.uniform1f(progPc.u.uFirst, firstMask ? 1 : 0);
+        gl.uniform1f(progPc.u.uKStatic, 0.3);
+        draw(masks[0].fb, masks[0].w, masks[0].h);
+        gl.bindVertexArray(null);
+        firstMask = false;
+        maskReady = true;
+        stats.engine = 'rvm-pc'; stats.delegate = 'PC';
+        aiN++;
+        if (t - aiT0 >= 2000) { stats.aiFps = Math.round((aiN * 1000) / (t - aiT0)); aiN = 0; aiT0 = t; }
       }
       pollReadback();
       frameNo++;
       if (!maskReady || !masks) return;
-      composite(t, t);
-    } catch (e) { onError(e); } finally { vf.close(); }
+      composite(t, t, !!m);
+    } catch (e) { onError(e); } finally { slot.ts = null; }
   }
   loop();
 
@@ -675,6 +749,7 @@ export function startBackgroundRemoval({
     setMode(md) { mode = md; },
     setBackground,
     pushFrame,
+    presentFrame,
     stop() {
       stopped = true;
       rvm?.release();

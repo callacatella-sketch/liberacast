@@ -7,9 +7,11 @@
 //   const cam = connectCam({ video, token, phone: 'any', label: 'OBS', onState, onPhones });
 //   cam.command(phoneId, { camera: 'back' });  cam.watch(phoneId);  cam.close();
 
-// Native mode extras: wantMatte asks LiberaCast for background mattes computed on the PC; onFrame(frame, {rotate, mirror},
-// matte) then receives each decoded VideoFrame together with its own matte (the consumer closes the frame).
-export function connectCam({ video, token = '', phone = 'any', label = 'Viewer', onState = () => {}, onPhones = () => {}, wantMatte = false, onFrame = null }) {
+// Native mode extras: wantMatte asks LiberaCast for background mattes computed on the PC; frameSink then gets each
+// decoded VideoFrame at once — push(frame, {rotate, mirror}), it closes the frame — and, when its matte is known,
+// present(timestamp, mattePrev, matteNext, mix): its own matte, or the two nearest with a blend factor.
+export function connectCam({ video, token = '', phone = 'any', label = 'Viewer', onState = () => {}, onPhones = () => {}, wantMatte = false, frameSink = null, reloadOnUpdate = false }) {
+  let build = null; // LiberaCast's start id: a different one after a reconnection means it was updated
   let ws = null;
   let closed = false;
   let retry = 0;
@@ -34,7 +36,6 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
     }
     if (nat) {
       try { if (nat.dec && nat.dec.state !== 'closed') nat.dec.close(); } catch { /* ignore */ }
-      for (const f of nat.queue) f.frame.close();
       nat.stream.getTracks().forEach((t) => t.stop());
       nat = null;
     }
@@ -159,24 +160,27 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
     const now = performance.now();
     while (n.queue.length) {
       const f = n.queue[0];
-      let matte = n.mattes.get(f.ts);
-      if (!matte) {
-        // a later matte exists (this frame was skipped by the AI) or it waited long enough: use the newest older one
-        const later = n.lastMatte && n.lastMatte.ts > f.ts;
-        if (!later && now - f.t < MATTE_WAIT && n.queue.length < 6) break;
-        for (const m of n.mattes.values()) if (!matte || Math.abs(m.ts - f.ts) < Math.abs(matte.ts - f.ts)) matte = m;
-        matte ||= n.lastMatte;
+      const own = n.mattes.get(f.ts);
+      if (own) { n.queue.shift(); frameSink.present(f.ts, own, null, 0); continue; }
+      // No matte of its own (the AI analyses every other frame at 60 fps): blend the nearest before and after.
+      let prev = null; let next = null;
+      for (const m of n.mattes.values()) {
+        if (m.ts < f.ts && (!prev || m.ts > prev.ts)) prev = m;
+        if (m.ts > f.ts && (!next || m.ts < next.ts)) next = m;
       }
+      if (next) { n.queue.shift(); frameSink.present(f.ts, prev || next, prev ? next : null, prev ? (f.ts - prev.ts) / (next.ts - prev.ts) : 0); continue; }
+      if (now - f.t < MATTE_WAIT && n.queue.length < 10) break; // its matte (or the next one) is on its way
       n.queue.shift();
-      onFrame(f.frame, { rotate: n.meta.rotate || 0, mirror: !!n.meta.mirror }, matte || null);
+      frameSink.present(f.ts, prev || n.lastMatte, null, 0);
     }
   }
   setInterval(() => { if (nat?.queue.length) releaseFrames(nat); }, 15);
 
   function drawNative(n, frame) {
     if (nat !== n) { frame.close(); return; }
-    if (onFrame && wantMatte && performance.now() - n.lastMatteAt < 1000) {
-      n.queue.push({ frame, ts: frame.timestamp, t: performance.now() });
+    if (frameSink && wantMatte && performance.now() - n.lastMatteAt < 1000) {
+      n.queue.push({ ts: frame.timestamp, t: performance.now() });
+      frameSink.push(frame, { rotate: n.meta.rotate || 0, mirror: !!n.meta.mirror }); // to the GPU at once
       releaseFrames(n);
       return;
     }
@@ -240,7 +244,11 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
       }
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
-      if (m.type === 'hello') { retry = 0; onPhones(m.phones || []); send({ type: 'watch', phone: want, label }); }
+      if (m.type === 'hello') {
+        if (reloadOnUpdate && build && m.build && m.build !== build) { location.reload(); return; }
+        build = m.build || build;
+        retry = 0; onPhones(m.phones || []); send({ type: 'watch', phone: want, label });
+      }
       else if (m.type === 'phones') onPhones(m.list || []);
       else if (m.type === 'attached') { if (!m.phone) { resetMedia(); setState('waiting'); } else setState('connecting', { phone: m.phone }); }
       else if (m.type === 'phone-left') { resetMedia(); setState('waiting'); }

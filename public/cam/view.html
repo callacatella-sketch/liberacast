@@ -79,7 +79,11 @@
   const pcMatte = !!bg && q.get('ai') !== 'fast'; // native phones: mattes computed by LiberaCast on the PC's GPU
   const cam = connectCam({
     wantMatte: pcMatte,
-    onFrame: pcMatte ? (frame, meta, matte) => (window.liberacastBg ? window.liberacastBg.pushFrame(frame, meta, matte) : frame.close()) : null,
+    reloadOnUpdate: true, // OBS keeps this page open for weeks: pick up LiberaCast updates by itself
+    frameSink: pcMatte ? {
+      push: (frame, meta) => (window.liberacastBg ? window.liberacastBg.pushFrame(frame, meta) : frame.close()),
+      present: (ts, a, b, mix) => window.liberacastBg?.presentFrame(ts, a, b, mix),
+    } : null,
     video, token: q.get('token') || '', phone: q.get('phone') || 'any', label: q.get('label') || 'OBS',
     onState(s, info) {
       wait.style.display = showWait && s !== 'live' ? 'block' : 'none';

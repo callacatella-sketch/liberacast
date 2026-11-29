@@ -25,6 +25,8 @@ import { emit, log } from '../events.js';
 export const camWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
 
 const MAX_PHONES = 6;
+// Changes every time LiberaCast starts: viewers that ask for it (the OBS source) reload themselves after an update.
+const BUILD = Date.now().toString(36);
 const MAX_VIEWERS = 24;
 const phones = new Map(); // id -> { ws, id, name, transport, status, connectedAt, ip, mediaStart }
 const viewers = new Map(); // vid -> { ws, vid, want, label, attached, needKey, wantMatte }
@@ -178,7 +180,7 @@ export function handleViewer(ws) {
   if (viewers.size >= MAX_VIEWERS) { send(ws, { type: 'error', message: 'Troppe sorgenti collegate' }); return ws.close(); }
   const v = { ws, vid: crypto.randomBytes(6).toString('hex'), want: 'any', label: 'Viewer', attached: null };
   viewers.set(v.vid, v);
-  send(ws, { type: 'hello', vid: v.vid, phones: phoneList() });
+  send(ws, { type: 'hello', vid: v.vid, phones: phoneList(), build: BUILD });
   ws.on('message', (raw, isBinary) => {
     if (isBinary) return;
     let m;

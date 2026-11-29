@@ -110,9 +110,10 @@ export class Matting {
     this.size = matteSize(dispW, dispH);
     const [w, h] = this.size;
     const turn = { 90: ['transpose=1'], 180: ['hflip', 'vflip'], 270: ['transpose=2'] }[r] || [];
-    // Shrink first (cheap), then turn upright; 8-bit planar R, G, B (gbrp's planes reordered).
+    // Shrink first (area filter: no aliasing on fine hair, which would make the matte shimmer), then turn upright;
+    // 8-bit planar R, G, B (gbrp's planes reordered).
     const [sw, sh] = r % 180 ? [h, w] : [w, h];
-    const vf = [`scale=${sw}:${sh}:flags=bilinear`, ...turn, ...(mirror ? ['hflip'] : []), 'format=gbrp', 'shuffleplanes=2:0:1'].join(',');
+    const vf = [`scale=${sw}:${sh}:flags=area`, ...turn, ...(mirror ? ['hflip'] : []), 'format=gbrp', 'shuffleplanes=2:0:1'].join(',');
     // At 30 fps one decoding thread in low-delay mode is plenty and adds no delay; at 60 fps two threads keep up even when
     // the CPU is busy (a game, OBS), for one frame of extra delay.
     // No -fflags nobuffer: it makes FFmpeg drop the first frames, which would break the frame ↔ timestamp pairing.
@@ -138,6 +139,9 @@ export class Matting {
         if (pts === undefined) continue;
         this.stats.frames++;
         this.tick('f');
+        // At 60 fps the model takes every other frame (30 mattes/s, regular); viewers blend the two nearest for the
+        // frames in between. At 30 fps, every frame.
+        if ((this.meta.fps || 30) >= 50 && (this.decoded = (this.decoded || 0) + 1) % 2) continue;
         // Keep only the newest frame for the worker: never fall behind the live picture.
         this.latest = { pts, planes: cur };
         cur = new Uint8Array(frameBytes);

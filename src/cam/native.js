@@ -132,14 +132,9 @@ class Session {
 
   send(o) { if (this.sock && !this.sock.destroyed) this.sock.write(json(o)); }
 
-  // Frame rate actually captured. While the PC computes background mattes, 30 fps unless the user picked 60 with the
-  // background removal on: then every frame gets its own matte (exact outline, no lag) and, in a dim room, the sensor
-  // gets twice the light per frame.
-  captureFps() {
-    if (this.matting && this.opts.matteFps) return this.opts.matteFps;
-    if (this.matting) return 30;
-    return Number(this.opts.fps) >= 50 ? 60 : 30;
-  }
+  // Frame rate captured: 60 is smoother (with PC mattes the viewers interpolate every other frame), 30 gives the sensor
+  // twice the light per frame in a dim room.
+  captureFps() { return Number(this.opts.fps) >= 50 ? 60 : 30; }
 
   capture() {
     const [w, h] = SIZES[this.opts.res] || SIZES[1080];
@@ -308,7 +303,7 @@ class Session {
     if (c.res && SIZES[c.res]) { this.opts.res = Number(c.res); restart = true; }
     if (c.fps) {
       const f = Number(c.fps) >= 50 ? 60 : 30;
-      if (this.matting) this.opts.matteFps = f; else this.opts.fps = f; // with mattes on, remember it apart
+      this.opts.fps = f;
       restart = true;
     }
     if ('torch' in c) { this.opts.torch = !!c.torch; this.send({ cmd: 'torch', on: !!c.torch }); }
