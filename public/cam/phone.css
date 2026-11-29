@@ -39,5 +39,10 @@ form { display: flex; gap: 8px; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .tips ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
 #dim { position: fixed; inset: 0; background: #000; z-index: 10; display: grid; place-items: center; color: #333; text-align: center; }
+/* Front camera light: the whole screen glows; a small bar keeps the intensity slider at hand. */
+#screenlight { position: fixed; inset: 0; z-index: 15; background: #fff; display: flex; align-items: flex-end; justify-content: center; padding: 0 16px max(28px, env(safe-area-inset-bottom)); }
+.sl-panel { display: flex; align-items: center; gap: 10px; width: min(100%, 420px); padding: 8px 10px; border-radius: 14px; background: rgba(0, 0, 0, .55); color: #fff; }
+.sl-panel input { margin: 0; flex: 1; }
+.sl-panel .btn { padding: 8px 12px; font-size: 14px; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #222838; border: 1px solid var(--border); padding: 10px 14px;
   border-radius: 10px; font-size: 14px; z-index: 20; max-width: 90vw; }

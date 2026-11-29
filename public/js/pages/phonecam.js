@@ -11,7 +11,7 @@ export async function render(el, ctx) {
   let st = await api('/api/cam');
   let selected = 'any';
   let phones = st.phones || [];
-  const obs = { phone: 'any', fit: 'contain', mirror: false, audio: false, wait: true, bg: '' };
+  const obs = { phone: 'any', fit: 'auto', mirror: false, audio: false, wait: true, bg: '' };
   let cam = null;
   let wifiIdx = 0;
 
@@ -26,6 +26,7 @@ export async function render(el, ctx) {
     const q = new URLSearchParams({ token: st.viewerToken });
     if (obs.phone !== 'any') q.set('phone', obs.phone);
     if (obs.fit === 'cover') q.set('fit', 'cover');
+    if (obs.fit === 'auto') q.set('frame', 'auto'); else if (obs.bg) q.set('frame', 'off');
     if (obs.mirror) q.set('mirror', '1');
     if (obs.audio) q.set('audio', '1');
     if (!obs.wait) q.set('wait', '0');
@@ -87,11 +88,12 @@ export async function render(el, ctx) {
         <select class="sm" data-cmdsel="res">${[['720', '720p'], ['1080', '1080p'], ['2160', '4K']].map(([v, l]) => `<option value="${v}" ${String(s.res) === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
         ${(s.fpsMax || 30) >= 50 ? `<select class="sm" data-cmdsel="fps">${['30', '60'].map((v) => `<option value="${v}" ${String(s.fps >= 50 ? 60 : 30) === v ? 'selected' : ''}>${v} fps</option>`).join('')}</select>` : '<span class="small muted">30 fps (massimo del telefono)</span>'}
         <button class="btn sm ${s.mic ? 'primary' : ''}" data-cmd='{"mic":${!s.mic}}'>${icon('mic', 14)} Microfono ${s.mic ? 'acceso' : 'spento'}</button>
-        ${s.torchAvailable ? `<button class="btn sm ${s.torch ? 'primary' : ''}" data-cmd='{"torch":${!s.torch}}'>🔦 Torcia</button>` : ''}
+        ${s.torchAvailable ? `<button class="btn sm ${s.torch ? 'primary' : ''}" data-cmd='{"torch":${!s.torch}}'>${s.lightKind === 'screen' ? '☀️ Luce dallo schermo' : '🔦 Torcia'}</button>` : ''}
         <button class="btn sm" data-cmd='{"rotate":"next"}' title="Gira l'immagine di 90°: con il telefono di lato ottieni 1920×1080">↻ Ruota immagine${s.rotate ? ` (${s.rotate}°)` : ''}</button>
         <button class="btn sm" data-cmd='{"dim":true}'>🌙 Schermo del telefono scuro</button>
       </div>
-      ${s.zoomMax && s.zoomMax > (s.zoomMin ?? 1) ? `<label class="field">Zoom<input type="range" id="zoom" min="${s.zoomMin}" max="${s.zoomMax}" step="0.1" value="${s.zoom || s.zoomMin}"></label>` : ''}` : '';
+      ${s.zoomMax && s.zoomMax > (s.zoomMin ?? 1) ? `<label class="field">Zoom<input type="range" id="zoom" min="${s.zoomMin}" max="${s.zoomMax}" step="0.1" value="${s.zoom || s.zoomMin}"></label>` : ''}
+      ${s.torchAvailable ? `<label class="field">Intensità luce <span class="hint">${s.lightKind === 'screen' ? 'Lo schermo del telefono fa da pannello luminoso.' : 'Dal browser il LED si può solo accendere o spegnere: l’intensità viene applicata come esposizione (50% = metà luce).'}</span><input type="range" id="light" min="10" max="100" step="5" value="${s.light || 100}"></label>` : ''}` : '';
     return `<div class="card"><div class="card-head"><h2>${icon('phone', 18)} Telefoni collegati</h2>
         ${phones.length > 1 ? `<select id="sel-phone">${phones.map((x) => `<option value="${esc(x.id)}" ${x.id === p?.id ? 'selected' : ''}>${esc(PHONE_LABEL(x))}</option>`).join('')}</select>` : ''}</div>
       <div class="stack">
@@ -108,7 +110,7 @@ export async function render(el, ctx) {
     return `<div class="card"><div class="card-head"><h2>${icon('monitor', 18)} Usala in OBS</h2></div><div class="stack">
       <div class="grid g2">
         <label class="field">Telefono<select id="o-phone"><option value="any">Il primo collegato</option>${phones.map((x) => `<option value="${esc(x.id)}" ${obs.phone === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
-        <label class="field">Inquadratura<select id="o-fit"><option value="contain" ${obs.fit === 'contain' ? 'selected' : ''}>Intera (con bordi se serve)</option><option value="cover" ${obs.fit === 'cover' ? 'selected' : ''}>Riempi (taglia i bordi)</option></select></label>
+        <label class="field">Inquadratura<select id="o-fit"><option value="auto" ${obs.fit === 'auto' ? 'selected' : ''}>Segui la persona (zoom automatico)</option><option value="contain" ${obs.fit === 'contain' ? 'selected' : ''}>Intera (con bordi se serve)</option><option value="cover" ${obs.fit === 'cover' ? 'selected' : ''}>Riempi (taglia i bordi)</option></select></label>
       </div>
       <label class="field">Sfondo <span class="hint">«Rimosso» lascia solo te, su sfondo trasparente: un green screen senza green screen. Funziona con qualsiasi scheda video, anche senza RTX.</span><select id="o-bg"><option value="" ${!obs.bg ? 'selected' : ''}>Originale</option><option value="remove" ${obs.bg === 'remove' ? 'selected' : ''}>Rimosso (green screen virtuale)</option><option value="blur" ${obs.bg === 'blur' ? 'selected' : ''}>Sfocato</option></select></label>
       <div class="row wrap" style="gap:14px">
@@ -119,7 +121,7 @@ export async function render(el, ctx) {
       <div class="input-group"><input type="text" readonly id="obs-url" value="${esc(obsUrl())}"><button class="btn primary" id="copy-obs">${icon('copy', 15)} Copia</button></div>
       <ol class="small" style="margin:0;padding-left:18px;line-height:1.7">
         <li>In OBS: <b>Sorgenti → + → Browser</b>, incolla il link.</li>
-        <li>Larghezza <b>1920</b>, altezza <b>1080</b> (1080 × 1920 se tieni il telefono in verticale).</li>
+        <li>Larghezza e altezza: la misura del riquadro che vuoi in scena, per esempio <b>720 × 900</b> per un riquadro a figura intera, <b>1920 × 1080</b> a tutto schermo. Con «Segui la persona» l'immagine si adatta da sola al riquadro.</li>
         <li>Se usi il microfono del telefono, spunta <b>«Controlla l'audio tramite OBS»</b>.</li>
       </ol>
       <p class="small faint" style="margin:0">Il link contiene una chiave privata: non condividerlo. <a href="#" id="new-token">Genera un nuovo link</a> (va poi aggiornato in OBS).</p>
@@ -228,6 +230,7 @@ export async function render(el, ctx) {
   });
   el.addEventListener('input', (e) => {
     if (e.target.id === 'zoom') { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { zoom: Number(e.target.value) }); }
+    if (e.target.id === 'light') { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, { light: Number(e.target.value) }); }
   });
 
   // USB devices come and go: refresh that card every few seconds.

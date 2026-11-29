@@ -1,7 +1,7 @@
 // LiberaCast Cam — phone side. Captures the camera (and optionally the microphone) and sends it to LiberaCast:
 //  - over Wi-Fi with WebRTC, one peer connection per viewer (OBS, dashboard, Studio), straight to the PC;
 //  - over USB (page opened at http://localhost through the adb tunnel) as MediaRecorder WebM chunks on the WebSocket.
-// The PC can also control the phone remotely (camera, quality, torch, zoom, microphone).
+// The PC can also control the phone remotely (camera, quality, light and its intensity, zoom, microphone).
 const $ = (s) => document.querySelector(s);
 // Wi-Fi pages are always https (LAN listener); the USB tunnel serves plain http on localhost. The server confirms the
 // transport in its 'welcome' message, which is what counts.
@@ -20,6 +20,7 @@ const defaultName = () => (/iPhone/.test(navigator.userAgent) ? 'iPhone' : /Andr
 const cfg = {
   facing: mem.get('facing', 'environment'), res: Number(mem.get('res', 1080)), fps: Number(mem.get('fps', 30)),
   mic: mem.get('mic', true), name: mem.get('name', defaultName()), rotate: Number(mem.get('rotate', 0)) || 0,
+  light: Math.min(100, Math.max(10, Number(mem.get('light', 100)) || 100)), // light intensity, %
 };
 let code = (location.pathname.match(/^\/c\/([\w-]+)/) || [])[1] || mem.get('code', '');
 let stream = null;
@@ -60,6 +61,9 @@ function updateInfo() {
   $('#flip').querySelector('span').textContent = cfg.facing === 'user' ? '🤳' : '📷';
   $('#mic').classList.toggle('off', !cfg.mic);
   $('#torch').classList.toggle('on', torchOn);
+  $('#torch').lastChild.textContent = lightKind() === 'screen' ? 'Luce schermo' : 'Torcia';
+  $('#light').value = String(cfg.light); $('#light2').value = String(cfg.light);
+  $('#light-val').textContent = `${cfg.light}%`;
   $('#res').value = String(cfg.res);
   $('#fps').value = String(cfg.fps);
   $('#rotate').value = String(cfg.rotate);
@@ -178,6 +182,7 @@ async function startCamera() {
   $('#pv').classList.toggle('mirror', cfg.facing === 'user');
   $('#start').hidden = true;
   torchOn = false;
+  await applyLight();
   setupCapabilities();
   fillLenses();
   // Some phones report the torch only once the camera is fully running: check again shortly after.
@@ -210,7 +215,8 @@ let fpsReal = null;
 function setupCapabilities() {
   const vt = stream?.getVideoTracks()[0];
   const caps = vt?.getCapabilities?.() || {};
-  $('#torch').disabled = !caps.torch;
+  $('#torch').disabled = !lightKind();
+  $('#light-row').hidden = !lightKind();
   // Offer 60 fps only when the camera allows it (many phones give web pages 30 fps at most).
   const fpsMax = caps.frameRate?.max || 30;
   const opt60 = $('#fps').querySelector('option[value="60"]');
@@ -226,10 +232,48 @@ function setupCapabilities() {
   }
 }
 
+// ---------------------------------------------------------------- light
+// Back camera: the LED torch. Browsers can only switch it on or off (no strength level), so its intensity is applied as
+// exposure, in real photographic stops: 50% = half the light = -1 EV, 25% = -2 EV.
+// Front camera (no LED): the screen becomes a white light panel whose brightness follows the same slider.
+function lightKind() {
+  const caps = stream?.getVideoTracks()[0]?.getCapabilities?.() || {};
+  if (caps.torch) return 'led';
+  return stream && cfg.facing === 'user' ? 'screen' : null;
+}
+async function applyLight() {
+  const vt = stream?.getVideoTracks()[0];
+  const caps = vt?.getCapabilities?.() || {};
+  const kind = lightKind();
+  const sl = $('#screenlight');
+  sl.hidden = !(torchOn && kind === 'screen');
+  const g = Math.round(255 * (0.08 + 0.92 * (cfg.light / 100)));
+  sl.style.background = `rgb(${g}, ${g}, ${g})`;
+  if (!sl.hidden) $('#dim').hidden = true;
+  const ec = caps.exposureCompensation;
+  if (vt && ec && kind === 'led') {
+    const step = ec.step || 0.1;
+    const ev = torchOn ? Math.max(ec.min, Math.min(0, Math.log2(cfg.light / 100))) : 0;
+    await vt.applyConstraints({ advanced: [{ exposureCompensation: Math.round(ev / step) * step }] }).catch(() => {});
+  }
+}
 async function setTorch(on) {
   const vt = stream?.getVideoTracks()[0];
   if (!vt) return;
-  try { await vt.applyConstraints({ advanced: [{ torch: !!on }] }); torchOn = !!on; } catch { toast('Torcia non disponibile'); }
+  const kind = lightKind();
+  if (kind === 'led') {
+    try { await vt.applyConstraints({ advanced: [{ torch: !!on }] }); torchOn = !!on; } catch { toast('Torcia non disponibile'); }
+  } else if (kind === 'screen') {
+    torchOn = !!on;
+    if (torchOn) toast('Luce dallo schermo: alza la luminosità del telefono al massimo', 4500);
+  } else toast('Luce non disponibile con questa fotocamera');
+  await applyLight();
+  updateInfo(); sendStatus();
+}
+async function setLight(level) {
+  cfg.light = Math.min(100, Math.max(10, Math.round(Number(level) || 100)));
+  mem.set('light', cfg.light);
+  await applyLight();
   updateInfo(); sendStatus();
 }
 async function setZoom(v) {
@@ -362,6 +406,7 @@ async function applyCommand(cmd) {
   if (cmd.camera || cmd.res || cmd.fps) await startCamera().catch((e) => toast(e.message));
   if ('mic' in cmd) await setMic(cmd.mic);
   if ('torch' in cmd) await setTorch(cmd.torch);
+  if ('light' in cmd) await setLight(cmd.light);
   if ('zoom' in cmd) await setZoom(cmd.zoom);
   if ('dim' in cmd) $('#dim').hidden = !cmd.dim;
   if ('rotate' in cmd) await setRotation(cmd.rotate === 'next' ? cfg.rotate + 90 : cmd.rotate);
@@ -386,7 +431,7 @@ function sendStatus() {
     fps: Math.round(st.frameRate || 0) || null, fpsReal, res: cfg.res, codec: recorder ? (/mp4/.test(recorder.mimeType) ? 'h264' : 'webm') : (usb ? null : 'webrtc'),
     lens: lensesFor(cfg.facing).findIndex((c) => c.deviceId === st.deviceId), lenses: lensesFor(cfg.facing).length,
     fpsMax: caps.frameRate?.max || null, orientation: outSize()[0] && outSize()[1] ? (outSize()[0] >= outSize()[1] ? 'landscape' : 'portrait') : null, mic: cfg.mic && !!stream?.getAudioTracks().length,
-    torch: torchOn, torchAvailable: !!caps.torch, zoom: st.zoom || null, zoomMin: caps.zoom?.min ?? null, zoomMax: caps.zoom?.max ?? null,
+    torch: torchOn, torchAvailable: !!lightKind(), lightKind: lightKind(), light: cfg.light, zoom: st.zoom || null, zoomMin: caps.zoom?.min ?? null, zoomMax: caps.zoom?.max ?? null,
     battery: battery ? Math.round(battery.level * 100) : null, charging: battery ? battery.charging : null, viewers: viewers.size,
   });
 }
@@ -481,6 +526,9 @@ $('#start').onclick = () => startCamera().catch((e) => toast(`Fotocamera non dis
 $('#flip').onclick = () => applyCommand({ camera: 'toggle' });
 $('#mic').onclick = () => setMic(!cfg.mic);
 $('#torch').onclick = () => setTorch(!torchOn);
+$('#light').oninput = (e) => setLight(e.target.value);
+$('#light2').oninput = (e) => setLight(e.target.value);
+$('#light-off').onclick = () => setTorch(false);
 $('#dim-btn').onclick = () => { $('#dim').hidden = false; };
 $('#dim').onclick = () => { $('#dim').hidden = true; };
 $('#res').onchange = (e) => applyCommand({ res: Number(e.target.value) });
