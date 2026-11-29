@@ -1,6 +1,7 @@
 // LiberaCast Cam — viewer side. Plays a phone camera into a <video> element, whichever way the phone is connected:
 //  - Wi-Fi: WebRTC peer connection set up through the LiberaCast hub (the phone sends the offer);
-//  - USB:   WebM chunks relayed by the hub, played with Media Source Extensions, kept close to the live edge.
+//  - USB:   WebM chunks relayed by the hub, played with Media Source Extensions, kept close to the live edge;
+//  - USB native mode (no browser on the phone, up to 60 fps): H.264 access units relayed by the hub, decoded with WebCodecs.
 // Used by the OBS browser source (view.html), the dashboard page and the browser Studio.
 //
 //   const cam = connectCam({ video, token, phone: 'any', label: 'OBS', onState, onPhones });
@@ -15,6 +16,7 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
   let pcFrom = null;
   let pendingIce = [];
   let mse = null; // { ms, sb, queue, url }
+  let nat = null; // native mode: { from, canvas, ctx, stream, meta, config, codec, dec, needKey }
   let state = '';
   const setState = (s, info) => { if (s !== state || info) { state = s; onState(s, info); } };
   const send = (o) => { if (ws?.readyState === 1) ws.send(JSON.stringify(o)); };
@@ -27,6 +29,11 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
       try { if (mse.ms.readyState === 'open') mse.ms.endOfStream(); } catch { /* ignore */ }
       URL.revokeObjectURL(mse.url);
       mse = null;
+    }
+    if (nat) {
+      try { if (nat.dec && nat.dec.state !== 'closed') nat.dec.close(); } catch { /* ignore */ }
+      nat.stream.getTracks().forEach((t) => t.stop());
+      nat = null;
     }
     video.removeAttribute('src');
     video.srcObject = null;
@@ -105,6 +112,79 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
   }
   const timer = setInterval(() => { trim(); if (video.paused && (video.srcObject || video.src)) video.play().catch(() => {}); }, 250);
 
+  // ---------------------------------------------------------------- USB native mode: WebCodecs
+  // LiberaCast runs a small program on the phone that films with the camera API and the hardware encoder. The hub relays
+  // binary messages: [2][SPS+PPS] (codec setup) or [3][8-byte timestamp µs][flags, bit0 = keyframe][Annex-B H.264].
+  // Frames are decoded (on the GPU when possible) and drawn — turned as asked — on a canvas whose stream feeds the <video>,
+  // so background removal, OBS and the dashboard work exactly as with the other transports.
+  function avcCodec(cfg) {
+    for (let i = 0; i + 6 < cfg.length; i++) {
+      if (cfg[i] === 0 && cfg[i + 1] === 0 && cfg[i + 2] === 1 && (cfg[i + 3] & 0x1f) === 7) {
+        const hex = (b) => b.toString(16).padStart(2, '0');
+        return `avc1.${hex(cfg[i + 4])}${hex(cfg[i + 5])}${hex(cfg[i + 6])}`;
+      }
+    }
+    return 'avc1.640028';
+  }
+  function startNative(meta, from) {
+    resetMedia();
+    if (!window.VideoDecoder) { setState('error', { message: 'Questo browser non supporta la modalità nativa (WebCodecs)' }); return; }
+    const canvas = document.createElement('canvas');
+    canvas.width = meta.width || 1920; canvas.height = meta.height || 1080;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    nat = { from, canvas, ctx, stream: canvas.captureStream(), meta, config: null, codec: null, dec: null, needKey: true, lastAsk: 0 };
+    video.srcObject = nat.stream;
+    video.play().catch(() => {});
+    setState('live', { transport: 'native' });
+  }
+  function drawNative(n, frame) {
+    if (nat !== n) { frame.close(); return; }
+    const w = frame.displayWidth; const h = frame.displayHeight;
+    const r = (((n.meta.rotate || 0) % 360) + 360) % 360;
+    const W = r % 180 ? h : w; const H = r % 180 ? w : h;
+    if (n.canvas.width !== W || n.canvas.height !== H) { n.canvas.width = W; n.canvas.height = H; }
+    n.ctx.setTransform(1, 0, 0, 1, W / 2, H / 2);
+    if (n.meta.mirror) n.ctx.scale(-1, 1); // mirror the upright picture, then turn the frame
+    n.ctx.rotate((r * Math.PI) / 180);
+    n.ctx.drawImage(frame, -w / 2, -h / 2, w, h);
+    frame.close();
+  }
+  function configureNative(n) {
+    try { if (n.dec && n.dec.state !== 'closed') n.dec.close(); } catch { /* ignore */ }
+    n.codec = avcCodec(n.config);
+    n.dec = new VideoDecoder({
+      output: (frame) => drawNative(n, frame),
+      error: (e) => { console.warn('LiberaCast Cam:', e.message); n.dec = null; n.needKey = true; },
+    });
+    n.dec.configure({ codec: n.codec, optimizeForLatency: true });
+    n.needKey = true;
+  }
+  const askKey = (n) => {
+    if (performance.now() - n.lastAsk < 800) return;
+    n.lastAsk = performance.now();
+    send({ type: 'command', phone: n.from, cmd: { keyframe: true } });
+  };
+  function onNative(buf) {
+    const n = nat;
+    const b = new Uint8Array(buf);
+    if (b[0] === 2) { n.config = b.slice(1); configureNative(n); return; }
+    if (b[0] !== 3 || b.length < 11 || !n.config) return;
+    const key = (b[9] & 1) === 1;
+    if (!n.dec || n.dec.state === 'closed') configureNative(n);
+    if (n.needKey && !key) { askKey(n); return; }
+    // The decoder is falling behind (slow PC): skip to the next keyframe instead of drifting late.
+    if (!key && n.dec.decodeQueueSize > 4) { n.needKey = true; askKey(n); return; }
+    let data = b.subarray(10);
+    if (key) { // the codec setup travels once: put it in front of every keyframe so any of them can start decoding
+      const k = new Uint8Array(n.config.length + data.length);
+      k.set(n.config); k.set(data, n.config.length);
+      data = k;
+      n.needKey = false;
+    }
+    const timestamp = Number(new DataView(buf, 1, 8).getBigUint64(0));
+    try { n.dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data })); } catch { n.needKey = true; askKey(n); }
+  }
+
   // ---------------------------------------------------------------- hub connection
   function open() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -113,7 +193,8 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
     setState('connecting');
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') {
-        if (mse) { mse.queue.push(ev.data); if (mse.queue.length > 120) mse.queue.splice(0, mse.queue.length - 60); pump(); }
+        if (nat) onNative(ev.data);
+        else if (mse) { mse.queue.push(ev.data); if (mse.queue.length > 120) mse.queue.splice(0, mse.queue.length - 60); pump(); }
         return;
       }
       let m;
@@ -123,7 +204,8 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
       else if (m.type === 'attached') { if (!m.phone) { resetMedia(); setState('waiting'); } else setState('connecting', { phone: m.phone }); }
       else if (m.type === 'phone-left') { resetMedia(); setState('waiting'); }
       else if (m.type === 'signal') onSignal(m.from, m.data).catch((e) => console.warn('LiberaCast Cam:', e));
-      else if (m.type === 'media-start') startMse(m.mime, m.from);
+      else if (m.type === 'media-start') { if (m.native) startNative(m.native, m.from); else startMse(m.mime, m.from); }
+      else if (m.type === 'media-meta' && nat && m.native) Object.assign(nat.meta, m.native);
       else if (m.type === 'error') setState('error', { message: m.message });
     };
     ws.onclose = () => {
@@ -138,6 +220,8 @@ export function connectCam({ video, token = '', phone = 'any', label = 'Viewer',
   return {
     watch(id) { want = id || 'any'; send({ type: 'watch', phone: want, label }); },
     command(phoneId, cmd) { send({ type: 'command', phone: phoneId, cmd }); },
+    // Diagnostics shown in LiberaCast's log (an OBS browser source has no visible console).
+    report(data) { send({ type: 'diag', data }); },
     close() { closed = true; clearInterval(timer); ws?.close(); resetMedia(); },
     get state() { return state; },
   };

@@ -17,6 +17,7 @@ import { chatStatus, getMessages, restartSource, sendYoutubeMessage, startChat, 
 import { buildAuthorizeUrl, getAccessToken, takePending } from './social/oauth.js';
 import { camSettings, camStatus, regenerate, restartCam } from './cam/index.js';
 import { openOnPhone } from './cam/adb.js';
+import { startNative, stopNative } from './cam/native.js';
 import {
   completeOAuth, connectManual, defaultProfileId, nextQueueSlot, oauthAppsMeta, providerById, providersMeta,
   publishPost, sanitizeAccount, verifyAccount,
@@ -557,6 +558,17 @@ router.post('/api/cam/open-on-phone', async (req, res) => {
   const { serial } = await readJson(req);
   try { await openOnPhone(String(serial || ''), camStatus().usbUrl); } catch (e) { fail(400, e.message); }
   sendJson(res, 200, { ok: true });
+});
+
+// Native USB mode: LiberaCast runs its own camera program on the phone (no browser, up to 60 fps).
+router.post('/api/cam/native', async (req, res) => {
+  const { serial, action, camera, fps, res: resolution } = await readJson(req);
+  if (!camSettings().enabled) fail(400, 'Attiva prima la fotocamera del telefono');
+  try {
+    if (action === 'stop') await stopNative(String(serial || ''));
+    else await startNative(String(serial || ''), { ...(camera ? { camera: camera === 'front' ? 'front' : 'back' } : {}), fps: Number(fps) >= 50 ? 60 : 30, res: Number(resolution) === 720 ? 720 : 1080 });
+  } catch (e) { fail(400, e.message); }
+  sendJson(res, 200, camStatus());
 });
 
 // ------------------------------------------------------------------ settings & API keys

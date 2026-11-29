@@ -1,0 +1,13 @@
+LiberaCast Cam native USB server (android/cam-server)
+Copyright (C) LiberaCast contributors. Licensed under AGPL-3.0-or-later (see ../../LICENSE).
+
+This component uses the technique of scrcpy-server for running framework code from a bare
+app_process started by adb (a hand-built ActivityThread and system Context, a Context that reports
+the "com.android.shell" package, the ConfigurationController workaround for Samsung builds, and a
+CameraManager built through its hidden Context constructor). No scrcpy source file is copied; the
+code was written independently following that approach.
+
+scrcpy - https://github.com/Genymobile/scrcpy
+Copyright (C) 2018 Genymobile
+Copyright (C) 2018-2025 Romain Vimont
+Licensed under the Apache License, Version 2.0: http://www.apache.org/licenses/LICENSE-2.0

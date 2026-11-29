@@ -43,10 +43,16 @@ export async function render(el, ctx) {
     } else if (!a.devices?.length) {
       inner = `<p class="small muted" style="margin:0">Nessun telefono collegato via USB. Collega il cavo e, la prima volta, accetta <b>«Consentire il debug USB?»</b> sul telefono.</p>`;
     } else {
-      inner = a.devices.map((d) => `<div class="list-item row" style="justify-content:space-between;gap:10px">
+      inner = a.devices.map((d) => { const nat = (st.native || []).find((x) => x.serial === d.serial); return `<div class="list-item row wrap" style="justify-content:space-between;gap:10px">
         <div><b>${esc(d.model || d.serial)}</b><div class="small muted">${d.state === 'device' ? (d.reversed ? '✅ tunnel USB attivo' : `⚠️ ${esc(d.error || 'tunnel non attivo')}`) : d.state === 'unauthorized' ? '⚠️ Sul telefono tocca «Consenti» alla richiesta di debug USB' : esc(d.state)}</div></div>
-        ${d.state === 'device' && d.reversed ? `<button class="btn sm primary" data-open="${esc(d.serial)}">${icon('external', 14)} Apri sul telefono</button>` : ''}
-      </div>`).join('');
+        <div class="row wrap" style="gap:8px">
+        ${d.state === 'device' && d.reversed && !nat ? `<button class="btn sm" data-open="${esc(d.serial)}">${icon('external', 14)} Apri nel browser del telefono</button>` : ''}
+        ${d.state === 'device' ? (nat && nat.state !== 'error' && nat.state !== 'stopped'
+    ? `<button class="btn sm" data-native-stop="${esc(d.serial)}">⏹ Ferma la modalità nativa</button>`
+    : `<button class="btn sm primary" data-native="${esc(d.serial)}" title="Senza browser: LiberaCast usa direttamente la fotocamera e il codificatore video del telefono">⚡ Modalità nativa (fino a 60 fps)</button>`) : ''}
+        </div>
+        ${nat ? `<div class="small ${nat.state === 'error' ? '' : 'muted'}" style="flex-basis:100%">${nat.state === 'error' ? `⚠️ ${esc(nat.error || 'errore')}` : nat.started ? `⚡ Nativa: ${nat.started.w}×${nat.started.h} a ${nat.started.fps} fps${nat.started.highSpeed ? ' (sensore ad alta velocità: serve buona luce)' : ''}${nat.fpsOut != null ? ` · ${Math.round(nat.fpsOut)} fps reali` : ''}` : '⏳ Avvio sul telefono…'}</div>` : ''}
+      </div>`; }).join('');
     }
     return `<div class="card"><div class="card-head"><h2>${icon('link', 18)} Collega con il cavo USB</h2><span class="badge">Consigliato con Wi-Fi lento</span></div><div class="stack">
       <ol class="small" style="margin:0;padding-left:18px;line-height:1.7">
@@ -55,7 +61,7 @@ export async function render(el, ctx) {
         <li>Premi <b>Apri sul telefono</b> qui sotto (oppure apri sul telefono <code>${esc(st.usbUrl)}</code>).</li>
       </ol>
       ${inner}
-      <p class="small faint" style="margin:0">Il video passa nel cavo, senza Wi-Fi e senza avvisi di certificato. Con iPhone usa il Wi-Fi.</p>
+      <p class="small faint" style="margin:0">Il video passa nel cavo, senza Wi-Fi e senza avvisi di certificato. Con iPhone usa il Wi-Fi.<br><b>Modalità nativa</b> (Android): niente browser, LiberaCast usa direttamente la fotocamera e il codificatore del telefono — fino a 60 fps dove il telefono lo permette, meno ritardo, telefono meno caldo. Chiudi prima la pagina LiberaCast Cam nel browser del telefono. Tieni il telefono di lato per l'immagine orizzontale.</p>
     </div></div>`;
   }
 
@@ -101,7 +107,7 @@ export async function render(el, ctx) {
           <video id="preview" autoplay playsinline muted style="width:100%;height:100%;object-fit:contain"></video>
           <div class="overlay-badge" id="pv-badge" style="position:absolute;left:8px;top:8px"></div>
         </div>
-        ${p ? `<div class="small muted">${esc(PHONE_LABEL(p))} · ${s.camera === 'front' ? 'fotocamera frontale' : 'fotocamera posteriore'}${s.orientation ? ` · ${s.orientation === 'landscape' ? 'orizzontale' : 'verticale'}` : ''}${s.width ? ` · ${s.width}×${s.height}` : ''}${s.fpsReal ? ` · ${s.fpsReal} fps reali${s.fps && s.fpsReal < s.fps * 0.7 ? ' ⚠️ (poca luce o telefono caldo)' : ''}` : s.fps ? ` · ${s.fps} fps` : ''}${s.codec === 'h264' ? ' · H.264' : s.codec === 'webm' ? ' · WebM' : ''}${s.battery != null ? ` · batteria ${s.battery}%${s.charging ? ' ⚡' : ''}` : ''}${s.hidden ? ' · ⚠️ pagina in secondo piano sul telefono' : ''}${!s.running ? ' · ⚠️ fotocamera non avviata sul telefono' : ''}</div>${controls}`
+        ${p ? `<div class="small muted">${esc(PHONE_LABEL(p))} · ${s.camera === 'front' ? 'fotocamera frontale' : 'fotocamera posteriore'}${s.orientation ? ` · ${s.orientation === 'landscape' ? 'orizzontale' : 'verticale'}` : ''}${s.width ? ` · ${s.width}×${s.height}` : ''}${s.fpsReal ? ` · ${s.fpsReal} fps reali${s.fps && s.fpsReal < s.fps * 0.7 ? ' ⚠️ (poca luce o telefono caldo)' : ''}` : s.fps ? ` · ${s.fps} fps` : ''}${s.codec === 'h264' ? ' · H.264' : s.codec === 'webm' ? ' · WebM' : ''}${s.battery != null ? ` · batteria ${s.battery}%${s.charging ? ' ⚡' : ''}` : ''}${s.hidden ? ' · ⚠️ pagina in secondo piano sul telefono' : ''}${!s.running ? (s.released ? ' · ⚡ fotocamera ceduta alla modalità nativa' : ' · ⚠️ fotocamera non avviata sul telefono') : ''}</div>${controls}`
         : `<div class="empty" style="padding:18px">${icon('phone', 30)}<h3>Nessun telefono collegato</h3><p class="small">Collega il telefono via Wi-Fi o USB: l'anteprima apparirà qui.</p></div>`}
       </div></div>`;
   }
@@ -204,6 +210,11 @@ export async function render(el, ctx) {
     if (b.dataset.copy) copyText(b.dataset.copy);
     if (b.id === 'copy-obs') copyText(obsUrl(), 'Link per OBS copiato');
     if (b.dataset.cmd) { const p = phones.find((x) => x.id === selected) || phones[0]; if (p) cam?.command(p.id, JSON.parse(b.dataset.cmd)); }
+    if (b.dataset.native || b.dataset.nativeStop) {
+      const serial = b.dataset.native || b.dataset.nativeStop;
+      b.disabled = true;
+      try { st = await api('/api/cam/native', { method: 'POST', body: { serial, action: b.dataset.nativeStop ? 'stop' : 'start', fps: 60 } }); draw(); } catch (err) { toastErr(err); b.disabled = false; }
+    }
     if (b.dataset.open) {
       try { await api('/api/cam/open-on-phone', { method: 'POST', body: { serial: b.dataset.open } }); toast('Pagina aperta sul telefono: consenti la fotocamera', 'ok'); } catch (err) { toastErr(err); }
     }
@@ -238,7 +249,8 @@ export async function render(el, ctx) {
     if (!st.enabled) return;
     try {
       const next = await api('/api/cam');
-      const changed = JSON.stringify(next.adb?.devices) !== JSON.stringify(st.adb?.devices) || next.adb?.found !== st.adb?.found || next.error !== st.error;
+      const changed = JSON.stringify(next.adb?.devices) !== JSON.stringify(st.adb?.devices) || next.adb?.found !== st.adb?.found || next.error !== st.error
+        || JSON.stringify(next.native) !== JSON.stringify(st.native);
       st = { ...next, phones };
       if (changed) {
         const adbEl = [...el.querySelectorAll('.split > .stack:first-child > .card')][1];

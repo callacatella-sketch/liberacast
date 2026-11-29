@@ -13,6 +13,7 @@ import { randomToken } from '../security.js';
 import { adbStatus, startAdb, stopAdb } from './adb.js';
 import { ensureCert } from './cert.js';
 import { camWss, disconnectAll, handlePhone, handleViewer, phoneList } from './hub.js';
+import { nativeStatus, stopAllNative } from './native.js';
 
 const CODE_CHARS = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/l/I
 const randomCode = (n = 8) => Array.from(crypto.randomBytes(n), (b) => CODE_CHARS[b % CODE_CHARS.length]).join('');
@@ -126,6 +127,7 @@ export async function startCam() {
 }
 
 export async function stopCam() {
+  await stopAllNative();
   stopAdb();
   disconnectAll({ phonesOnly: true });
   if (lan) await new Promise((r) => lan.close(() => r()));
@@ -149,6 +151,7 @@ export function camStatus() {
     obsUrl: `http://localhost:${config.port}/cam/view.html?token=${s.viewerToken}`,
     phones: phoneList(),
     adb: adbStatus(),
+    native: nativeStatus(),
     cert: certInfo,
   };
 }

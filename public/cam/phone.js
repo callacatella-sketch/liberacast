@@ -149,7 +149,33 @@ function fillLenses() {
 }
 
 let retargeted = false;
+// ---------------------------------------------------------------- native mode hand-over
+// Android lets only one camera user at a time here: when the PC starts LiberaCast's native mode (its own camera program,
+// up to 60 fps), this page lets go of the camera, and takes it back when native mode stops.
+let released = false;
+function releaseCamera() {
+  released = true;
+  stopRecorder();
+  for (const pc of peers.values()) pc.close();
+  peers.clear();
+  out?.stop();
+  out = null;
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null;
+  torchOn = false;
+  $('#pv').srcObject = null;
+  $('#released').hidden = false;
+  updateInfo(); updatePill(); sendStatus();
+}
+async function resumeCamera() {
+  if (!released) return;
+  released = false;
+  $('#released').hidden = true;
+  await startCamera().catch((e) => toast(e.message));
+}
+
 async function startCamera() {
+  if (released) return;
   const [w, h] = RES[cfg.res] || RES[1080];
   if (!cameras.some((c) => c.label)) await listCameras().catch(() => {});
   const dev = pickDevice();
@@ -399,6 +425,8 @@ async function streamChanged(old) {
 
 // ---------------------------------------------------------------- remote control from the PC
 async function applyCommand(cmd) {
+  if (cmd.release) { releaseCamera(); return; }
+  if (cmd.resume) { await resumeCamera(); return; }
   if (cmd.camera) cfg.facing = cmd.camera === 'toggle' ? (cfg.facing === 'user' ? 'environment' : 'user') : cmd.camera === 'front' ? 'user' : 'environment';
   if (cmd.res && RES[cmd.res]) cfg.res = Number(cmd.res);
   if (cmd.fps && [24, 25, 30, 50, 60].includes(Number(cmd.fps))) cfg.fps = Number(cmd.fps);
@@ -426,7 +454,7 @@ function sendStatus() {
   const st = vt?.getSettings() || {};
   const caps = vt?.getCapabilities?.() || {};
   send({
-    type: 'status', name: cfg.name, running: !!stream, hidden: document.visibilityState !== 'visible',
+    type: 'status', name: cfg.name, running: !!stream, released, hidden: document.visibilityState !== 'visible',
     camera: cfg.facing === 'user' ? 'front' : 'back', width: outSize()[0] || null, height: outSize()[1] || null, rotate: cfg.rotate,
     fps: Math.round(st.frameRate || 0) || null, fpsReal, res: cfg.res, codec: recorder ? (/mp4/.test(recorder.mimeType) ? 'h264' : 'webm') : (usb ? null : 'webrtc'),
     lens: lensesFor(cfg.facing).findIndex((c) => c.deviceId === st.deviceId), lenses: lensesFor(cfg.facing).length,
@@ -449,7 +477,12 @@ function connect() {
   ws.onmessage = async (ev) => {
     let m;
     try { m = JSON.parse(ev.data); } catch { return; }
-    if (m.type === 'welcome') { if (m.transport) { transport = m.transport; usb = transport === 'ws'; linkInfo(); updateInfo(); } sendStatus(); }
+    if (m.type === 'welcome') {
+      if (m.transport) { transport = m.transport; usb = transport === 'ws'; linkInfo(); updateInfo(); }
+      // LiberaCast restarted: native mode is not running any more, take the camera back (it asks again if needed).
+      if (released) resumeCamera();
+      sendStatus();
+    }
     else if (m.type === 'viewer-join') { viewers.add(m.vid); if (usb) restartRecorder(); else createPeer(m.vid).catch((e) => toast(e.message)); }
     else if (m.type === 'viewer-leave') { viewers.delete(m.vid); peers.get(m.vid)?.close(); peers.delete(m.vid); if (usb && !viewers.size) stopRecorder(); }
     else if (m.type === 'signal') onSignal(m.from, m.data).catch(() => {});

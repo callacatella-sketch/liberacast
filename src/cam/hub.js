@@ -15,6 +15,9 @@
 //   ws:     phone -> hub {type:'media-start', mime}       hub -> viewers {type:'media-start', from, mime} then binary chunks
 //   phone  -> hub  {type:'status', ...}                  hub -> viewers {type:'phones', list}
 //   viewer -> hub  {type:'command', phone, cmd}          hub -> phone  {type:'command', cmd}
+//
+// A third transport, "native" (USB without a browser, see native.js), is a phone driven by LiberaCast itself through
+// addVirtualPhone(): it receives the same messages as a function call and sends H.264 to the viewers with sendMedia().
 import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { emit, log } from '../events.js';
@@ -24,7 +27,7 @@ export const camWss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024
 const MAX_PHONES = 6;
 const MAX_VIEWERS = 24;
 const phones = new Map(); // id -> { ws, id, name, transport, status, connectedAt, ip, mediaStart }
-const viewers = new Map(); // vid -> { ws, vid, want, label, attached }
+const viewers = new Map(); // vid -> { ws, vid, want, label, attached, needKey }
 
 const send = (ws, o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
 const cleanId = (v, max = 40) => String(v || '').replace(/[^\w-]/g, '').slice(0, max);
@@ -33,6 +36,8 @@ const cleanText = (v, max = 60) => String(v || '').replace(/[\u0000-\u001f<>]/g,
 // The phone a viewer is attached to: its explicit choice, or the first phone connected ("any").
 function target(v) {
   if (v.want && v.want !== 'any') return phones.has(v.want) ? v.want : null;
+  // "any": a native-mode phone first (started on purpose from the PC), then the first one connected.
+  for (const p of phones.values()) if (p.transport === 'native') return p.id;
   return phones.keys().next().value || null;
 }
 
@@ -58,6 +63,7 @@ function attach(v) {
     if (old) send(old.ws, { type: 'viewer-leave', vid: v.vid });
   }
   v.attached = id;
+  v.needKey = true; // native transport: a new viewer starts on a keyframe
   const p = id && phones.get(id);
   if (p) send(p.ws, { type: 'viewer-join', vid: v.vid, label: v.label, transport: p.transport });
   send(v.ws, { type: 'attached', phone: p ? { id: p.id, name: p.name, transport: p.transport } : null });
@@ -102,15 +108,62 @@ export function handlePhone(ws, req, transport) {
       broadcastPhones();
     }
   });
-  ws.on('close', () => {
-    if (!me || phones.get(me.id) !== me) return;
-    phones.delete(me.id);
-    log('info', 'cam', `Telefono scollegato: ${me.name}`);
-    for (const v of viewers.values()) {
-      if (v.attached === me.id) { v.attached = null; send(v.ws, { type: 'phone-left', id: me.id }); attach(v); }
-    }
-    broadcastPhones();
-  });
+  ws.on('close', () => removePhone(me));
+}
+
+function removePhone(me) {
+  if (!me || phones.get(me.id) !== me) return;
+  phones.delete(me.id);
+  log('info', 'cam', `Telefono scollegato: ${me.name}`);
+  for (const v of viewers.values()) {
+    if (v.attached === me.id) { v.attached = null; send(v.ws, { type: 'phone-left', id: me.id }); attach(v); }
+  }
+  broadcastPhones();
+}
+
+// Viewers on "any" move to the phone that target() now prefers (e.g. when native mode starts).
+function retarget() {
+  for (const v of viewers.values()) if (target(v) !== v.attached) attach(v);
+}
+
+// A phone driven by LiberaCast itself (native USB mode). onMessage receives what a phone's WebSocket would: viewer-join,
+// viewer-leave, command. Returns the controls to publish its status and media.
+export function addVirtualPhone({ id, name, transport = 'native', onMessage }) {
+  const fake = { readyState: 1, send(text) { try { onMessage(JSON.parse(text)); } catch (e) { log('warn', 'cam', e.message); } }, close() {} };
+  const prev = phones.get(id);
+  if (prev) prev.ws.close(4000, 'replaced');
+  const me = { ws: fake, id, name: cleanText(name) || 'Telefono', transport, status: {}, connectedAt: new Date().toISOString(), ip: 'usb', mediaStart: null };
+  phones.set(id, me);
+  log('info', 'cam', `Telefono collegato: ${me.name} (USB nativo)`);
+  broadcastPhones();
+  retarget();
+  const attachedViewers = () => [...viewers.values()].filter((v) => v.attached === id && v.ws.readyState === 1);
+  return {
+    get viewers() { return attachedViewers().length; },
+    setStatus(status) { me.status = status; broadcastPhones(); },
+    // Tells viewers (all, or one that just joined) what is coming: {codec setup comes as media}.
+    mediaStart(native, vid = null) {
+      me.mediaStart = { native };
+      for (const v of attachedViewers()) if (!vid || v.vid === vid) { v.needKey = true; send(v.ws, { type: 'media-start', from: id, mime: 'video/h264;native', native }); }
+    },
+    mediaMeta(native) { for (const v of attachedViewers()) send(v.ws, { type: 'media-meta', from: id, native }); },
+    // Sends one binary message to the attached viewers. A viewer that cannot keep up skips to the next keyframe instead of
+    // piling up delay. Returns true when some viewer is waiting for a keyframe.
+    sendMedia(buf, { key = false, setup = false, vid = null } = {}) {
+      let wantKey = false;
+      for (const v of attachedViewers()) {
+        if (vid && v.vid !== vid) continue;
+        if (setup) { v.ws.send(buf, { binary: true }); continue; }
+        if (v.ws.bufferedAmount > 4 * 1024 * 1024) { v.needKey = true; wantKey = true; continue; }
+        if (v.needKey && !key) { wantKey = true; continue; }
+        if (key) v.needKey = false;
+        v.ws.send(buf, { binary: true });
+      }
+      return wantKey;
+    },
+    rename(n) { me.name = cleanText(n) || me.name; broadcastPhones(); },
+    close() { fake.readyState = 3; removePhone(me); },
+  };
 }
 
 export function handleViewer(ws) {
@@ -130,6 +183,12 @@ export function handleViewer(ws) {
     } else if (m.type === 'signal') {
       const p = phones.get(cleanId(m.to));
       if (p && v.attached === p.id) send(p.ws, { type: 'signal', from: v.vid, data: m.data });
+    } else if (m.type === 'diag') {
+      // Errors and a startup report from viewers such as the OBS browser source, which has no visible console.
+      const now = Date.now();
+      if (now - (v.lastDiag || 0) < 2000) return;
+      v.lastDiag = now;
+      log('info', 'cam', `${v.label}: ${JSON.stringify(m.data ?? null).slice(0, 600)}`);
     } else if (m.type === 'command') {
       const p = phones.get(cleanId(m.phone));
       if (p && m.cmd && typeof m.cmd === 'object') send(p.ws, { type: 'command', cmd: m.cmd });
@@ -142,6 +201,15 @@ export function handleViewer(ws) {
     broadcastPhones();
   });
 }
+
+// Sends a command to every browser phone on one transport (e.g. 'ws' = USB pages): used by native mode to make the page
+// let go of the camera, and take it back afterwards.
+export function commandPhones(transport, cmd) {
+  let n = 0;
+  for (const p of phones.values()) if (p.transport === transport) { send(p.ws, { type: 'command', cmd }); n++; }
+  return n;
+}
+export const phonesByTransport = (transport) => [...phones.values()].filter((p) => p.transport === transport).map((p) => ({ id: p.id, name: p.name, status: p.status }));
 
 // Used when the pairing code is regenerated or the feature is turned off.
 export function disconnectAll({ phonesOnly = false } = {}) {

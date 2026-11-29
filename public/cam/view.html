@@ -56,7 +56,7 @@
     const { startBackgroundRemoval } = await import('./bgremove.js');
     const remover = startBackgroundRemoval({
       video, canvas, mode: bg || 'none', fit, autoFrame: frame, delegate: q.get('seg') === 'cpu' ? 'CPU' : 'GPU',
-      onError: (e) => { console.error('LiberaCast Cam:', e); },
+      onError: (e) => { console.error('LiberaCast Cam:', e); window.liberacastReport?.({ error: String(e?.message || e) }); },
     });
     window.liberacastBg = remover; // for diagnostics
     if (bg === 'image' && q.get('bgimg')) {
@@ -73,13 +73,24 @@
     }
   }
 
-  connectCam({
+  const cam = connectCam({
     video, token: q.get('token') || '', phone: q.get('phone') || 'any', label: q.get('label') || 'OBS',
     onState(s, info) {
       wait.style.display = showWait && s !== 'live' ? 'block' : 'none';
       if (s === 'error') wait.firstChild.textContent = `⚠️ ${info?.message || 'Errore'}`;
     },
   });
+  // Problems inside OBS are invisible (no console): report them, and the processing state once, to LiberaCast's log.
+  const report = (data) => { try { cam.report(data); } catch { /* not connected yet */ } };
+  addEventListener('error', (e) => report({ error: String(e.message || e.error), at: `${e.filename || ''}:${e.lineno || ''}` }));
+  addEventListener('unhandledrejection', (e) => report({ error: String(e.reason?.message || e.reason) }));
+  window.liberacastReport = report;
+  setTimeout(() => {
+    const s = window.liberacastBg?.stats;
+    const gl = document.createElement('canvas').getContext('webgl2');
+    report({ startup: { ua: navigator.userAgent.match(/Chrome\/[\d.]+/)?.[0], webgl2: !!gl, floatLinear: !!gl?.getExtension('OES_texture_float_linear'), cbf: !!gl?.getExtension('EXT_color_buffer_float'),
+      video: `${video.videoWidth}x${video.videoHeight}`, canvas: `${canvas.width}x${canvas.height}`, stats: s || null, rvfc: 'requestVideoFrameCallback' in HTMLVideoElement.prototype } });
+  }, 12000);
 </script>
 </body>
 </html>
